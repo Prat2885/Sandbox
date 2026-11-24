@@ -1,0 +1,23 @@
+entryPoints:
+  web:
+    address: ":80"
+
+providers:
+  docker:
+    # Only containers labeled traefik.enable=true are routed.
+    exposedByDefault: false
+    network: sbx-edge
+    watch: true
+
+api:
+  dashboard: true
+
+accessLog:
+  format: json
+  fields:
+    headers:
+      defaultMode: drop
+
+log:
+  level: INFO
+  format: json

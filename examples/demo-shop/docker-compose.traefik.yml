@@ -1,0 +1,24 @@
+# Add-on that routes demo-shop through the platform's Traefik.
+# Usage: docker compose -f docker-compose.yml -f docker-compose.traefik.yml up -d
+# Requires the platform to be running (platform/docker-compose.yml).
+
+services:
+  api:
+    networks: [default, sbx-edge]
+    labels:
+      traefik.enable: "true"
+      traefik.http.routers.demo-api.rule: Host(`${SBX_HOST:-demo.localhost}`)
+      traefik.http.routers.demo-api.entrypoints: web
+      traefik.http.services.demo-api.loadbalancer.server.port: "3000"
+
+  mail:
+    networks: [default, sbx-edge]
+    labels:
+      traefik.enable: "true"
+      traefik.http.routers.demo-mail.rule: Host(`mail.${SBX_HOST:-demo.localhost}`)
+      traefik.http.routers.demo-mail.entrypoints: web
+      traefik.http.services.demo-mail.loadbalancer.server.port: "8025"
+
+networks:
+  sbx-edge:
+    external: true

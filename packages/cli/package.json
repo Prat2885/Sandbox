@@ -1,0 +1,10 @@
+{
+  "name": "@sbx/cli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "The sbx command: create, inspect and delete sandboxes through the controller",
+  "bin": {
+    "sbx": "./src/main.ts"
+  }
+}

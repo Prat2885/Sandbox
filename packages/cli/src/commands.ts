@@ -1,0 +1,283 @@
+import { execFile, spawn } from 'node:child_process';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { api, ApiFailure, ControllerDown, controllerUrl, type Sandbox, type SandboxEvent, type SandboxUrl } from './client';
+import { eventLine, expiresIn, formatCount, formatDuration, formatElapsed, primaryUrl, stateHint, table } from './format';
+
+export const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
+
+const CREATE_END = new Set(['ready', 'failed', 'interrupted']);
+const DELETE_END = new Set(['deleted', 'failed']);
+
+const out = (text = '') => process.stdout.write(text + '\n');
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function printUrls(urls: SandboxUrl[]) {
+  for (const u of urls) out(`  ${u.url.padEnd(34)} ${u.service}`);
+}
+
+/** Leaves the controller working in the background if the user presses Ctrl+C while watching. */
+function onInterrupt(message: string) {
+  process.once('SIGINT', () => {
+    out(`\n${message}`);
+    process.exit(130);
+  });
+}
+
+/** Prints events as they arrive until one of the `end` types shows up, and returns it. */
+async function watch(name: string, afterId: number, end: Set<string>, started: number): Promise<SandboxEvent> {
+  let after = afterId;
+  let misses = 0;
+  for (;;) {
+    let events: SandboxEvent[];
+    try {
+      events = await api.events(name, after);
+      misses = 0;
+    } catch (err) {
+      // A single dropped poll (e.g. a reused connection closing) shouldn't abort a long create.
+      if (err instanceof ControllerDown && ++misses < 10) {
+        await sleep(1000);
+        continue;
+      }
+      throw err;
+    }
+    for (const event of events) {
+      after = event.id;
+      const elapsed = `+${formatElapsed(Date.parse(event.at) - started)}`.padStart(9);
+      out(eventLine(elapsed, event.type, event.message));
+      if (end.has(event.type)) return event;
+    }
+    await sleep(1000);
+  }
+}
+
+async function lastEventId(name: string): Promise<number> {
+  let after = 0;
+  for (;;) {
+    const page = await api.events(name, after);
+    if (page.length === 0) return after;
+    after = page[page.length - 1]!.id;
+  }
+}
+
+export interface UpOptions {
+  spec?: string;
+  ttl?: string;
+  detach: boolean;
+}
+
+export async function up(name: string, opts: UpOptions): Promise<number> {
+  const started = Date.now();
+  let record;
+  try {
+    record = await api.create({ name, spec: opts.spec ? path.resolve(opts.spec) : undefined, ttl: opts.ttl });
+  } catch (err) {
+    if (err instanceof ApiFailure && err.code === 'exists') {
+      const existing = await api.get(name);
+      if (existing.state === 'running') {
+        out(`${name} is already running (expires ${expiresIn(existing.expiresAt)})`);
+        printUrls(existing.urls);
+        return 0;
+      }
+      out(`sandbox '${name}' already exists but is ${existing.state}`);
+      const hint = stateHint(existing);
+      if (hint) out(`  ${hint}`);
+      return 1;
+    }
+    if (err instanceof ApiFailure && err.code === 'busy') {
+      const existing = await api.get(name);
+      if (existing.status !== 'creating' || opts.detach) {
+        out(`${err.message}; check on it with: sbx status ${name}`);
+        return existing.status === 'creating' ? 0 : 1;
+      }
+      out(`${name} is already being created; following along`);
+      return follow(name, existing, Date.parse(existing.createdAt));
+    }
+    throw err;
+  }
+
+  out(`creating ${name} (expires ${expiresIn(record.expiresAt)})`);
+  if (opts.detach) {
+    out(`running in the background; check on it with: sbx status ${name}`);
+    return 0;
+  }
+  return follow(name, record, started);
+}
+
+async function follow(name: string, record: Sandbox, started: number): Promise<number> {
+  onInterrupt(`stopped watching; '${name}' is still being created in the background. Check on it with: sbx status ${name}`);
+  const end = await watch(name, 0, CREATE_END, started);
+  out();
+  if (end.type === 'ready') {
+    out(`${name} is ready (took ${formatElapsed(Date.now() - started)})`);
+    printUrls(record.urls);
+    return 0;
+  }
+  out(`${name} failed to start`);
+  out(`  ${stateHint({ name, state: 'failed' })}`);
+  return 1;
+}
+
+export async function down(name: string): Promise<number> {
+  const after = await lastEventId(name);
+  const started = Date.now();
+  await api.remove(name);
+  out(`deleting ${name}`);
+  onInterrupt(`stopped watching; '${name}' is still being deleted in the background.`);
+
+  const end = await watch(name, after, DELETE_END, started);
+  out();
+  if (end.type === 'deleted') {
+    out(`${name} is gone (took ${formatElapsed(Date.now() - started)}); nothing is left behind`);
+    return 0;
+  }
+  out(`deleting ${name} failed; run sbx down ${name} again, or see sbx status ${name}`);
+  return 1;
+}
+
+export async function ls(): Promise<number> {
+  const sandboxes = await api.list();
+  if (sandboxes.length === 0) {
+    out('no sandboxes yet; create one with: sbx up <name>');
+    return 0;
+  }
+  out(
+    table(
+      ['NAME', 'STATE', 'CONTAINERS', 'URL', 'EXPIRES'],
+      sandboxes.map((s) => [
+        s.name,
+        s.state,
+        formatCount(s.containersUp),
+        primaryUrl(s.name, s.urls)?.url ?? '-',
+        expiresIn(s.expiresAt),
+      ]),
+    ),
+  );
+  const attention = sandboxes.filter((s) => stateHint(s) && s.state !== 'creating');
+  if (attention.length > 0) {
+    out();
+    for (const s of attention) out(`${s.name}: ${stateHint(s)}`);
+  }
+  return 0;
+}
+
+const clock = (iso: string) =>
+  new Date(iso).toLocaleString('en-GB', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+
+export async function status(name: string): Promise<number> {
+  const s = await api.get(name);
+  out(`${s.name}  (app: ${s.app})`);
+  out(`  state      ${s.state}, ${formatCount(s.containersUp)} containers running`);
+  if (s.urls.length > 0) {
+    out(`  urls       ${s.urls[0]!.url}`);
+    for (const u of s.urls.slice(1)) out(`             ${u.url}`);
+  }
+  out(`  created    ${clock(s.createdAt)} (${formatDuration(Date.now() - Date.parse(s.createdAt))} ago)`);
+  out(`  expires    ${expiresIn(s.expiresAt)}`);
+  if (s.error) out(`  error      ${s.error.split('\n')[0]}`);
+  const hint = stateHint(s);
+  if (hint) out(`  note       ${hint}`);
+
+  out();
+  out('containers');
+  out(
+    table(
+      ['  NAME', 'STATE', 'STATUS'],
+      s.containers.map((c) => [`  ${c.name}`, c.state, c.status]),
+    ),
+  );
+
+  out();
+  out('recent events');
+  for (const e of s.events.slice(-12)) {
+    out(eventLine(`  ${new Date(e.at).toLocaleTimeString('en-GB')}`, e.type, e.message));
+  }
+  return 0;
+}
+
+export interface LogsOptions {
+  follow: boolean;
+  tail: number;
+}
+
+export async function logs(name: string, service: string | undefined, opts: LogsOptions): Promise<number> {
+  const res = await api.logs(name, { service, ...opts });
+  if (res.body) {
+    for await (const chunk of res.body) process.stdout.write(chunk);
+  }
+  return 0;
+}
+
+function openInBrowser(url: string) {
+  const [cmd, args] =
+    process.platform === 'win32'
+      ? ['rundll32', ['url.dll,FileProtocolHandler', url]]
+      : [process.platform === 'darwin' ? 'open' : 'xdg-open', [url]];
+  spawn(cmd as string, args as string[], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+}
+
+export async function open(name: string, service: string | undefined): Promise<number> {
+  const s = await api.get(name);
+  const target = service ? s.urls.find((u) => u.service === service) : primaryUrl(name, s.urls);
+  if (!target) {
+    out(
+      service
+        ? `'${service}' has no URL in ${name}; services with URLs: ${s.urls.map((u) => u.service).join(', ') || 'none'}`
+        : `${name} has no URLs`,
+    );
+    return 1;
+  }
+  if (s.state !== 'running') out(`warning: ${name} is ${s.state}, so the page may not load`);
+  out(`opening ${target.url}`);
+  openInBrowser(target.url);
+  return 0;
+}
+
+function run(cmd: string, args: string[]): Promise<string | null> {
+  return new Promise((resolve) => {
+    execFile(cmd, args, { windowsHide: true, timeout: 20_000 }, (err, stdout) => resolve(err ? null : String(stdout)));
+  });
+}
+
+export async function doctor(): Promise<number> {
+  let controller = true;
+  let docker: boolean;
+  let traefik: boolean;
+  try {
+    const health = await api.health();
+    docker = health.docker;
+    traefik = health.traefik;
+  } catch (err) {
+    if (!(err instanceof ControllerDown)) throw err;
+    controller = false;
+    docker = Boolean((await run('docker', ['info', '--format', '{{.ServerVersion}}']))?.trim());
+    traefik = docker && Boolean((await run('docker', ['ps', '-q', '--filter', 'label=sbx.role=platform']))?.trim());
+  }
+
+  const check = (ok: boolean, what: string, good: string, fix: string) =>
+    out(`${ok ? 'ok  ' : 'FAIL'}  ${what.padEnd(10)}  ${ok ? good : fix}`);
+  check(docker, 'docker', 'Docker is running', "Docker isn't running: start Docker Desktop and wait for 'Engine running'");
+  check(
+    traefik,
+    'traefik',
+    'the router for *.localhost is running',
+    docker
+      ? `Traefik isn't running: from ${repoRoot} run: docker compose -f platform/docker-compose.yml up -d`
+      : 'needs Docker first',
+  );
+  check(
+    controller,
+    'controller',
+    `listening at ${controllerUrl}`,
+    `the controller isn't running: in a separate terminal, from ${repoRoot} run: pnpm controller`,
+  );
+
+  if (controller && docker) {
+    const sandboxes = await api.list();
+    for (const s of sandboxes) {
+      const hint = stateHint(s);
+      if (hint) out(`note  ${s.name.padEnd(10)}  ${s.state}: ${hint}`);
+    }
+  }
+  return docker && traefik && controller ? 0 : 1;
+}

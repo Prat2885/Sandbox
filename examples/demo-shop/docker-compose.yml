@@ -1,0 +1,60 @@
+# Runs demo-shop on its own, without the sandbox platform.
+name: demo-shop
+
+x-app: &app
+  build: .
+  image: demo-shop:dev
+  environment: &app-env
+    DATABASE_URL: postgres://app:app@db:5432/app
+    SMTP_HOST: mail
+    SMTP_PORT: "1025"
+    GIT_BRANCH: local
+  mem_limit: 192m
+
+services:
+  db:
+    image: postgres:16-alpine
+    command: ["postgres", "-c", "max_wal_size=64MB", "-c", "shared_buffers=32MB"]
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app
+      POSTGRES_DB: app
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "app", "-d", "app"]
+      interval: 2s
+      retries: 30
+    mem_limit: 256m
+
+  api:
+    <<: *app
+    command: ["sh", "-c", "node scripts/migrate.js && node scripts/seed.js && node api/server.js"]
+    environment:
+      <<: *app-env
+      PORT: "3000"
+    ports:
+      - "3000:3000"
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3000/health"]
+      interval: 3s
+      retries: 20
+
+  worker:
+    <<: *app
+    command: ["node", "worker/worker.js"]
+    depends_on:
+      api:
+        condition: service_healthy
+
+  mail:
+    image: axllent/mailpit:v1.21
+    ports:
+      - "8025:8025"
+    mem_limit: 64m
+
+volumes:
+  db-data:

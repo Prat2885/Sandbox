@@ -1,0 +1,17 @@
+{
+  "name": "demo-shop",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "migrate": "node scripts/migrate.js",
+    "seed": "node scripts/seed.js",
+    "api": "node api/server.js",
+    "worker": "node worker/worker.js"
+  },
+  "dependencies": {
+    "express": "^5.1.0",
+    "nodemailer": "^6.9.16",
+    "pg": "^8.13.1"
+  }
+}

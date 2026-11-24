@@ -1,0 +1,72 @@
+# How the sandbox platform runs demo-shop.
+# Validate with: pnpm spec:check examples/demo-shop/sandbox.yaml
+
+version: 1
+name: demo-shop
+
+# This service gets the bare sandbox URL: http://<sandbox>.localhost
+primary: api
+
+build:
+  mode: image          # image = build a real image per sandbox | mount = run source from the branch checkout
+
+services:
+  db:
+    image: postgres:16-alpine
+    command: [postgres, -c, max_wal_size=64MB, -c, shared_buffers=32MB]
+    env:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app
+      POSTGRES_DB: app
+    volumes:
+      db-data: /var/lib/postgresql/data
+    healthcheck:
+      command: [pg_isready, -U, app, -d, app]
+    memory: 256m
+
+  api:
+    build: .
+    command: [node, api/server.js]
+    port: 3000
+    expose: true
+    env:
+      PORT: 3000
+      DATABASE_URL: postgres://app:app@db:5432/app
+    healthcheck:
+      path: /health
+    depends_on: [db]
+    memory: 192m
+
+  worker:
+    build: .
+    command: [node, worker/worker.js]
+    env:
+      DATABASE_URL: postgres://app:app@db:5432/app
+      SMTP_HOST: mail
+      SMTP_PORT: 1025
+    depends_on: [api, mail]
+    memory: 192m
+
+mocks:
+  # Captures every email the app sends: http://mail.<sandbox>.localhost
+  mail:
+    type: mailpit
+    expose: true
+
+data:
+  database:
+    service: db
+    engine: postgres
+    name: app
+    user: app
+  migrate:
+    service: api
+    command: [node, scripts/migrate.js]
+  seed:
+    service: api
+    command: [node, scripts/seed.js]
+  snapshot_after_seed: true
+
+limits:
+  memory: 768m
+  ttl: 4h

@@ -1,0 +1,26 @@
+# Shared platform services. Started once; every sandbox attaches to sbx-edge.
+name: sbx-platform
+
+services:
+  traefik:
+    image: traefik:v3.3
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:80:80"
+    volumes:
+      - ./traefik/traefik.yml:/etc/traefik/traefik.yml:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - sbx-edge
+    labels:
+      traefik.enable: "true"
+      traefik.http.routers.sbx-dashboard.rule: Host(`traefik.localhost`)
+      traefik.http.routers.sbx-dashboard.entrypoints: web
+      traefik.http.routers.sbx-dashboard.service: api@internal
+      sbx.managed: "true"
+      sbx.role: platform
+    mem_limit: 96m
+
+networks:
+  sbx-edge:
+    name: sbx-edge

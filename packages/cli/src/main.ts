@@ -1,0 +1,124 @@
+import { parseArgs, type ParseArgsConfig } from 'node:util';
+import { ApiFailure, ControllerDown } from './client';
+import { doctor, down, logs, ls, open, repoRoot, status, up } from './commands';
+
+const HELP = `sbx: throwaway copies of your app, one per name
+
+usage: sbx <command> [arguments]
+
+  up <name> [--ttl 4h] [--spec file] [-d]   create a sandbox and show progress (-d: don't wait)
+  ls                                         list sandboxes
+  status <name>                              URLs, containers and recent events of one sandbox
+  logs <name> [service] [-f] [--tail 100]    show logs (-f: keep following)
+  open <name> [service]                      open the sandbox in the browser
+  down <name>                                delete a sandbox and everything it created
+  doctor                                     check Docker, Traefik and the controller
+  help                                       show this help
+
+examples
+  sbx up alpha
+  sbx logs alpha api -f
+  sbx down alpha`;
+
+class UsageError extends Error {}
+
+interface Command {
+  usage: string;
+  options?: ParseArgsConfig['options'];
+  /** [min, max] positional arguments. */
+  positionals: [number, number];
+  run(args: string[], values: Record<string, string | boolean | undefined>): Promise<number>;
+}
+
+const commands: Record<string, Command> = {
+  up: {
+    usage: 'sbx up <name> [--ttl 4h] [--spec path/to/sandbox.yaml] [-d|--detach]',
+    options: { ttl: { type: 'string' }, spec: { type: 'string' }, detach: { type: 'boolean', short: 'd' } },
+    positionals: [1, 1],
+    run: ([name], v) =>
+      up(name!, { ttl: v.ttl as string | undefined, spec: v.spec as string | undefined, detach: Boolean(v.detach) }),
+  },
+  ls: { usage: 'sbx ls', positionals: [0, 0], run: () => ls() },
+  status: { usage: 'sbx status <name>', positionals: [1, 1], run: ([name]) => status(name!) },
+  logs: {
+    usage: 'sbx logs <name> [service] [-f|--follow] [--tail N]',
+    options: { follow: { type: 'boolean', short: 'f' }, tail: { type: 'string' } },
+    positionals: [1, 2],
+    run: ([name, service], v) => {
+      const tail = v.tail === undefined ? 100 : Number(v.tail);
+      if (!Number.isInteger(tail) || tail < 1) throw new UsageError('--tail must be a whole number above 0');
+      return logs(name!, service, { follow: Boolean(v.follow), tail });
+    },
+  },
+  open: { usage: 'sbx open <name> [service]', positionals: [1, 2], run: ([name, service]) => open(name!, service) },
+  down: { usage: 'sbx down <name>', positionals: [1, 1], run: ([name]) => down(name!) },
+  doctor: { usage: 'sbx doctor', positionals: [0, 0], run: () => doctor() },
+};
+commands.rm = commands.down!;
+commands.list = commands.ls!;
+
+function printError(err: unknown) {
+  if (err instanceof ControllerDown) {
+    console.error(`error: ${err.message}`);
+    console.error(`  start it in a separate terminal, from ${repoRoot}: pnpm controller`);
+    console.error('  then check everything with: sbx doctor');
+  } else if (err instanceof ApiFailure) {
+    const name = /sandbox '([^']+)'/.exec(err.message)?.[1] ?? /sbx\.name=([a-z0-9-]+)/.exec(err.message)?.[1];
+    if (err.code === 'exists_unmanaged' && name) {
+      console.error(`error: Docker still has leftovers tagged with '${name}' from outside the controller`);
+      console.error(`  clean them up with: sbx down ${name}`);
+    } else if (Array.isArray(err.details) && err.details.every((d) => typeof d === 'string')) {
+      // The message repeats the details after its first line.
+      console.error(`error: ${err.message.split('\n')[0]}`);
+      for (const detail of err.details) console.error(`  - ${detail}`);
+    } else {
+      console.error(`error: ${err.message}`);
+    }
+    if (err.code === 'docker_unavailable' || err.code === 'platform_down') console.error('  check everything with: sbx doctor');
+  } else {
+    console.error(`error: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+async function main(argv: string[]): Promise<number> {
+  const [name, ...rest] = argv;
+  if (!name || name === 'help' || name === '--help' || name === '-h') {
+    console.log(HELP);
+    return 0;
+  }
+  const command = commands[name];
+  if (!command) throw new UsageError(`unknown command '${name}'; run sbx help`);
+
+  let parsed;
+  try {
+    parsed = parseArgs({ args: rest, options: { ...command.options, help: { type: 'boolean', short: 'h' } }, allowPositionals: true });
+  } catch (err) {
+    const message = (err as Error).message;
+    const unknown = /^Unknown option '([^']+)'/.exec(message);
+    throw new UsageError(`${unknown ? `unknown option '${unknown[1]}'` : message}\nusage: ${command.usage}`);
+  }
+  if (parsed.values.help) {
+    console.log(`usage: ${command.usage}`);
+    return 0;
+  }
+  const [min, max] = command.positionals;
+  if (parsed.positionals.length < min || parsed.positionals.length > max) {
+    throw new UsageError(`usage: ${command.usage}`);
+  }
+  return command.run(parsed.positionals, parsed.values as Record<string, string | boolean | undefined>);
+}
+
+main(process.argv.slice(2)).then(
+  (code) => {
+    process.exitCode = code;
+  },
+  (err: unknown) => {
+    if (err instanceof UsageError) {
+      console.error(err.message);
+      process.exitCode = 2;
+      return;
+    }
+    printError(err);
+    process.exitCode = 1;
+  },
+);

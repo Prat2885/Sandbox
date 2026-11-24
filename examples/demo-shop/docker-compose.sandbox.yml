@@ -1,0 +1,103 @@
+# One isolated copy of demo-shop, reachable only through the platform's Traefik.
+# Each sandbox gets its own edge network shared only with Traefik, so sandboxes
+# never share a network with each other.
+#
+# Usage (from the repo root; requires the platform to be running):
+#   $env:SBX_NAME = "alpha"
+#   docker compose -p sbx-alpha -f examples/demo-shop/docker-compose.sandbox.yml up -d --build
+#   .\platform\scripts\ensure-networks.ps1 -Name alpha -File examples/demo-shop/docker-compose.sandbox.yml
+#
+# Teardown:
+#   .\platform\scripts\release-edge.ps1 -Name alpha
+#   docker compose -p sbx-alpha -f examples/demo-shop/docker-compose.sandbox.yml down -v
+
+x-sandbox-labels: &sandbox-labels
+  sbx.managed: "true"
+  sbx.name: ${SBX_NAME:?set SBX_NAME to the sandbox name}
+
+x-app: &app
+  build: .
+  image: demo-shop:dev
+  environment: &app-env
+    DATABASE_URL: postgres://app:app@db:5432/app
+    SMTP_HOST: mail
+    SMTP_PORT: "1025"
+    SANDBOX_NAME: ${SBX_NAME}
+    GIT_BRANCH: ${SBX_BRANCH:-local}
+    GIT_SHA: ${SBX_SHA:-unknown}
+  mem_limit: 192m
+
+services:
+  db:
+    image: postgres:16-alpine
+    command: ["postgres", "-c", "max_wal_size=64MB", "-c", "shared_buffers=32MB"]
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app
+      POSTGRES_DB: app
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "app", "-d", "app"]
+      interval: 2s
+      retries: 30
+    labels: *sandbox-labels
+    mem_limit: 256m
+
+  api:
+    <<: *app
+    command: ["sh", "-c", "node scripts/migrate.js && node scripts/seed.js && node api/server.js"]
+    environment:
+      <<: *app-env
+      PORT: "3000"
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3000/health"]
+      interval: 3s
+      retries: 20
+    networks: [default, edge]
+    # List form so ${SBX_NAME} is interpolated inside label keys too.
+    labels:
+      - sbx.managed=true
+      - sbx.name=${SBX_NAME}
+      - traefik.enable=true
+      - traefik.docker.network=sbx-${SBX_NAME}-edge
+      - traefik.http.routers.${SBX_NAME}-api.rule=Host(`${SBX_NAME}.localhost`)
+      - traefik.http.routers.${SBX_NAME}-api.entrypoints=web
+      - traefik.http.services.${SBX_NAME}-api.loadbalancer.server.port=3000
+
+  worker:
+    <<: *app
+    command: ["node", "worker/worker.js"]
+    depends_on:
+      api:
+        condition: service_healthy
+    labels: *sandbox-labels
+
+  mail:
+    image: axllent/mailpit:v1.21
+    networks: [default, edge]
+    labels:
+      - sbx.managed=true
+      - sbx.name=${SBX_NAME}
+      - traefik.enable=true
+      - traefik.docker.network=sbx-${SBX_NAME}-edge
+      - traefik.http.routers.${SBX_NAME}-mail.rule=Host(`mail.${SBX_NAME}.localhost`)
+      - traefik.http.routers.${SBX_NAME}-mail.entrypoints=web
+      - traefik.http.services.${SBX_NAME}-mail.loadbalancer.server.port=8025
+    mem_limit: 64m
+
+networks:
+  default:
+    labels: *sandbox-labels
+  edge:
+    name: sbx-${SBX_NAME}-edge
+    labels:
+      <<: *sandbox-labels
+      sbx.role: edge
+
+volumes:
+  db-data:
+    labels: *sandbox-labels

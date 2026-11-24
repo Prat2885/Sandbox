@@ -1,0 +1,20 @@
+{
+  "name": "@sbx/controller",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "tsx src/server.ts"
+  },
+  "dependencies": {
+    "@sbx/shared": "workspace:*",
+    "better-sqlite3": "^11.7.0",
+    "express": "^5.1.0",
+    "yaml": "^2.6.1",
+    "zod": "^3.24.1"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.12",
+    "@types/express": "^5.0.0"
+  }
+}
