@@ -52,6 +52,15 @@ export function lines(output: string): string[] {
     .filter(Boolean);
 }
 
+export async function imageExists(tag: string): Promise<boolean> {
+  try {
+    await docker(['image', 'inspect', '--format', '{{.Id}}', tag], { timeoutMs: 20_000 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function dockerAvailable(): Promise<boolean> {
   try {
     const version = await docker(['info', '--format', '{{.ServerVersion}}'], { timeoutMs: 20_000 });

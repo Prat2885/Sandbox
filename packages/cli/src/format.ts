@@ -39,6 +39,12 @@ export function table(header: string[], rows: string[][]): string {
   return [line(header), ...rows.map(line)].join('\n');
 }
 
+/** Where a sandbox's code comes from: "feature/x @ 0b5b23d", or "working folder". */
+export function sourceOf(s: Pick<Sandbox, 'branch' | 'commit' | 'mode'>): string {
+  const where = s.branch ? `${s.branch} @ ${s.commit?.slice(0, 7) ?? '?'}` : 'working folder';
+  return s.mode === 'mount' ? `${where} (live)` : where;
+}
+
 /** The URL people mean when they say "open the sandbox": the primary service's. */
 export function primaryUrl(name: string, urls: SandboxUrl[]): SandboxUrl | undefined {
   return urls.find((u) => u.host === `${name}.localhost`) ?? urls[0];
@@ -65,6 +71,8 @@ export function stateHint(s: Pick<Sandbox, 'name' | 'state'>): string | null {
       return `it's still being created; follow along with: sbx status ${s.name}`;
     case 'deleting':
       return `it's being deleted`;
+    case 'redeploying':
+      return `it's moving to a new commit; follow along with: sbx status ${s.name}`;
     default:
       return null;
   }

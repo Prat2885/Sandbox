@@ -12,9 +12,11 @@ const manager = new SandboxManager(store);
 
 const createBody = z
   .object({
-    name: z.string(),
+    name: z.string().optional(),
     spec: z.string().min(1).optional(),
     ttl: z.string().optional(),
+    branch: z.string().min(1).optional(),
+    mode: z.enum(['image', 'mount']).optional(),
   })
   .strict();
 
@@ -85,7 +87,12 @@ app.get('/sandboxes/:name/logs', async (req, res) => {
 app.post('/sandboxes', async (req, res) => {
   const body = createBody.parse(req.body ?? {});
   const op = await manager.create(body);
-  await respond(req, res, op, () => manager.describe(body.name), 201);
+  await respond(req, res, op, () => manager.describe(op.record.name), 201);
+});
+
+app.post('/sandboxes/:name/redeploy', async (req, res) => {
+  const op = await manager.redeploy(req.params.name);
+  await respond(req, res, op, () => manager.describe(op.record.name), 200);
 });
 
 app.delete('/sandboxes/:name', async (req, res) => {
@@ -125,6 +132,9 @@ const interrupted = store.markInterrupted();
 if (interrupted.length > 0) {
   log.warn('marked sandboxes interrupted by a previous controller stop as failed', { sandboxes: interrupted });
 }
+
+const watching = manager.resumeWatching();
+if (watching.length > 0) log.info('watching live-code sandboxes for changes', { sandboxes: watching });
 
 app.listen(config.port, config.host, () => {
   log.info('sbx controller listening', { url: `http://${config.host}:${config.port}`, state: config.stateDb });

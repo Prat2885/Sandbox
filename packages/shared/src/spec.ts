@@ -17,11 +17,22 @@ export const NAME_RE = /^[a-z][a-z0-9-]{0,29}$/;
 export const NAME_HINT =
   'must start with a lowercase letter and use only lowercase letters, digits or dashes (max 30 characters)';
 
+/** A valid sandbox name derived from a git branch: feature/Discounts_v2 -> feature-discounts-v2. */
+export function nameFromBranch(branch: string): string {
+  let name = branch
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  if (!/^[a-z]/.test(name)) name = `b-${name}`;
+  return name.slice(0, 30).replace(/-+$/, '');
+}
+
 const name = z.string().regex(NAME_RE, NAME_HINT);
 const memory = z.string().refine(isMemory, 'must look like 256m or 1g');
 const duration = z.string().refine(isDuration, 'must look like 30m, 4h or 2d');
 const command = z.array(z.string().min(1)).nonempty();
 const envValue = z.union([z.string(), z.number(), z.boolean()]).transform(String);
+const absolutePath = z.string().startsWith('/', 'must be an absolute container path');
 
 const build = z
   .union([
@@ -88,7 +99,17 @@ export const sandboxSpecSchema = z
     name,
     primary: z.string().optional(),
     build: z
-      .object({ mode: z.enum(['image', 'mount']).default('image') })
+      .object({
+        mode: z.enum(['image', 'mount']).default('image'),
+        /** Used in mount mode: where the source folder goes, and image folders it must not hide. */
+        mount: z
+          .object({
+            target: absolutePath.default('/app'),
+            keep: z.array(absolutePath).default(['/app/node_modules']),
+          })
+          .strict()
+          .default({}),
+      })
       .strict()
       .default({}),
     services: z
@@ -140,6 +161,12 @@ export const sandboxSpecSchema = z
       if (!needsStubs && m.stubs) issue([...at, 'stubs'], `is only allowed for http-mock or wiremock`);
       if (m.type !== 'localstack' && m.services) issue([...at, 'services'], 'is only allowed for localstack');
     }
+
+    spec.build.mount.keep.forEach((keep, i) => {
+      if (!keep.startsWith(`${spec.build.mount.target.replace(/\/+$/, '')}/`)) {
+        issue(['build', 'mount', 'keep', i], `must be inside the mount target ${spec.build.mount.target}`);
+      }
+    });
 
     if (spec.primary !== undefined) {
       const target = spec.services[spec.primary];

@@ -21,7 +21,11 @@ importers:
         specifier: ^2.1.8
         version: 2.1.9(@types/node@20.19.43)
 
-  packages/cli: {}
+  packages/cli:
+    dependencies:
+      '@sbx/shared':
+        specifier: workspace:*
+        version: link:../shared
 
   packages/controller:
     dependencies:

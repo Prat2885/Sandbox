@@ -25,6 +25,23 @@ export interface RenderOptions {
   name: string;
   branch?: string;
   sha?: string;
+  /** Mount mode only: fingerprint of each build context's dependency files, keyed by absolute context path. */
+  depsHashes?: Record<string, string>;
+}
+
+export interface ImageToBuild {
+  tag: string;
+  /** One service is enough to build a tag that several services share. */
+  service: string;
+  services: string[];
+  /** True when the tag pins its contents (a commit or a dependency fingerprint), so an existing image can be reused. */
+  reusable: boolean;
+}
+
+export interface SourceMount {
+  /** Host folder mounted into the containers. */
+  source: string;
+  services: string[];
 }
 
 export interface RenderedSandbox {
@@ -38,7 +55,9 @@ export interface RenderedSandbox {
   urls: SandboxUrl[];
   /** Docker network names each compose service must be attached to. */
   expectedNetworks: Record<string, string[]>;
-  buildServices: string[];
+  images: ImageToBuild[];
+  /** Empty in image mode. */
+  mounts: SourceMount[];
   /** Services grouped so each group only depends on earlier groups. */
   startWaves: string[][];
   /** Spec service -> compose service that runs its data steps. */
@@ -98,10 +117,7 @@ export function renderSandbox(loaded: LoadedSpec, opts: RenderOptions): Rendered
   const { spec, dir, file } = loaded;
   const { name } = opts;
 
-  if (spec.build.mode === 'mount') {
-    throw new RenderError("build mode 'mount' is not supported yet (planned for Phase 7); use mode: image");
-  }
-
+  const mountMode = spec.build.mode === 'mount';
   const project = `sbx-${name}`;
   const defaultNetwork = `${project}_default`;
   const edgeName = `${project}-edge`;
@@ -111,8 +127,8 @@ export function renderSandbox(loaded: LoadedSpec, opts: RenderOptions): Rendered
   const volumes: Record<string, unknown> = {};
   const urls: SandboxUrl[] = [];
   const expectedNetworks: Record<string, string[]> = {};
-  const buildTags = new Map<string, string>();
-  const buildServices: string[] = [];
+  const images = new Map<string, ImageToBuild>();
+  const mounts = new Map<string, SourceMount>();
 
   const routingLabels = (service: string, port: number, probePath: string) => {
     const host = hostFor(name, service, spec.primary);
@@ -135,17 +151,39 @@ export function renderSandbox(loaded: LoadedSpec, opts: RenderOptions): Rendered
   for (const [svcName, svc] of Object.entries(spec.services)) {
     let image = svc.image;
     let build: { context: string; dockerfile: string } | undefined;
+    const sourceMounts: Record<string, string>[] = [];
 
     if (svc.build) {
       const context = path.resolve(dir, svc.build.context);
       const dockerfile = svc.build.dockerfile ?? 'Dockerfile';
       const key = `${context}|${dockerfile}`;
-      if (!buildTags.has(key)) {
-        buildTags.set(key, buildTags.size === 0 ? `sbx/${spec.name}:dev` : `sbx/${spec.name}-${svcName}:dev`);
+      const depsHash = opts.depsHashes?.[context] ?? 'dev';
+      // Image mode: one image per commit. Mount mode: one per dependency set, since code comes from the mount.
+      const version = mountMode ? `deps-${depsHash}` : (opts.sha?.slice(0, 12) ?? 'dev');
+      let target = images.get(key);
+      if (!target) {
+        const repo = images.size === 0 ? `sbx/${spec.name}` : `sbx/${spec.name}-${svcName}`;
+        const reusable = mountMode ? opts.depsHashes?.[context] !== undefined : opts.sha !== undefined;
+        target = { tag: `${repo}:${version}`, service: svcName, services: [], reusable };
+        images.set(key, target);
       }
-      image = buildTags.get(key);
+      target.services.push(svcName);
+      image = target.tag;
       build = { context, dockerfile };
-      buildServices.push(svcName);
+
+      if (mountMode) {
+        const contextIndex = [...images.keys()].indexOf(key);
+        const mount = mounts.get(context) ?? { source: context, services: [] };
+        mount.services.push(svcName);
+        mounts.set(context, mount);
+        sourceMounts.push({ type: 'bind', source: escape(context), target: spec.build.mount.target });
+        // A named volume over e.g. node_modules keeps the image's copy visible under the mounted source.
+        spec.build.mount.keep.forEach((keepPath, i) => {
+          const volume = `deps-${contextIndex}-${i}-${depsHash.slice(0, 8)}`;
+          volumes[volume] = { labels: baseLabels };
+          sourceMounts.push({ type: 'volume', source: volume, target: keepPath });
+        });
+      }
     }
 
     const dependsOn = Object.fromEntries(
@@ -158,7 +196,10 @@ export function renderSandbox(loaded: LoadedSpec, opts: RenderOptions): Rendered
     for (const volume of Object.keys(svc.volumes)) {
       volumes[volume] = { labels: baseLabels };
     }
-    const volumeMounts = Object.entries(svc.volumes).map(([volume, mountPath]) => `${volume}:${mountPath}`);
+    const volumeMounts: (string | Record<string, string>)[] = [
+      ...Object.entries(svc.volumes).map(([volume, mountPath]) => `${volume}:${mountPath}`),
+      ...sourceMounts,
+    ];
 
     services[svcName] = compact({
       image,
@@ -233,7 +274,7 @@ export function renderSandbox(loaded: LoadedSpec, opts: RenderOptions): Rendered
     volumes: Object.keys(volumes).length > 0 ? volumes : undefined,
   });
 
-  const header = `# Generated by the sbx controller for sandbox '${name}' from ${file}\n# Do not edit; it is rewritten on every create.\n`;
+  const header = `# Generated by the sbx controller for sandbox '${name}' from ${file}\n# Do not edit; it is rewritten on every create and redeploy.\n`;
 
   return {
     name,
@@ -244,7 +285,8 @@ export function renderSandbox(loaded: LoadedSpec, opts: RenderOptions): Rendered
     yaml: header + stringify(compose, { lineWidth: 0 }),
     urls,
     expectedNetworks,
-    buildServices,
+    images: [...images.values()],
+    mounts: [...mounts.values()],
     startWaves: startWaves({
       ...Object.fromEntries(Object.entries(spec.services).map(([n, s]) => [n, s.depends_on])),
       ...Object.fromEntries(Object.keys(spec.mocks).map((n) => [n, []])),

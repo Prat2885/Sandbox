@@ -1,21 +1,36 @@
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import {
   isDuration,
   loadSpec,
   NAME_HINT,
   NAME_RE,
+  nameFromBranch,
   parseDurationMs,
   SpecError,
   type LoadedSpec,
 } from '@sbx/shared';
 import { config, repoRoot, RESERVED_NAMES } from './config';
-import { CommandError, compose, docker, dockerAvailable, lines } from './docker';
+import { CommandError, compose, docker, dockerAvailable, imageExists, lines } from './docker';
+import { addWorktree, checkoutWorktree, commitSubject, localBranches, removeWorktree, repoTop, resolveBranch } from './git';
 import { log } from './log';
 import { attachTraefik, detachTraefik, findTraefik, repairNetworks } from './networks';
-import { RenderError, renderSandbox, type RenderedSandbox } from './render';
+import { RenderError, renderSandbox, type ImageToBuild, type RenderedSandbox, type SourceMount } from './render';
+import { depsHash, SourceWatchers } from './source';
 import type { SandboxRecord, SandboxStatus, StateStore } from './state';
 import { waitForHealthy, waitForUrls } from './wait';
+
+/** Mount mode needs a dependency fingerprint per build context; image mode doesn't use them. */
+function dependencyHashes(loaded: LoadedSpec): Record<string, string> | undefined {
+  if (loaded.spec.build.mode !== 'mount') return undefined;
+  const hashes: Record<string, string> = {};
+  for (const svc of Object.values(loaded.spec.services)) {
+    if (!svc.build) continue;
+    const context = path.resolve(loaded.dir, svc.build.context);
+    hashes[context] = depsHash(context, svc.build.dockerfile);
+  }
+  return hashes;
+}
 
 export class ApiError extends Error {
   constructor(
@@ -30,10 +45,15 @@ export class ApiError extends Error {
 }
 
 export interface CreateInput {
-  name: string;
+  /** Defaults to a name derived from the branch. */
+  name?: string;
   /** Spec path relative to the repo root (or absolute). */
   spec?: string;
   ttl?: string;
+  /** Run this branch's latest commit instead of the working folder. */
+  branch?: string;
+  /** Overrides the spec's build.mode for this sandbox. */
+  mode?: 'image' | 'mount';
 }
 
 export interface Operation {
@@ -89,8 +109,133 @@ function liveState(record: SandboxRecord, count: ContainerCount | undefined | nu
 
 export class SandboxManager {
   private readonly busy = new Set<string>();
+  private readonly watchers = new SourceWatchers((name, services, files) => void this.reload(name, services, files));
 
   constructor(private readonly store: StateStore) {}
+
+  /** Re-attaches file watchers to live-code sandboxes after a controller restart. */
+  resumeWatching(): string[] {
+    const resumed = this.store.list().filter((r) => r.status === 'running' && r.mounts.length > 0);
+    for (const record of resumed) this.watchers.start(record.name, record.mounts);
+    return resumed.map((r) => r.name);
+  }
+
+  private startWatching(name: string, mounts: SourceMount[]) {
+    if (mounts.length === 0) return;
+    this.watchers.start(name, mounts);
+    const folders = mounts.map((m) => path.relative(repoRoot, m.source) || '.').join(', ');
+    this.event(name, 'watch', `watching ${folders} for changes`);
+  }
+
+  /** Restarts code services after files in a mounted source folder change. */
+  private async reload(name: string, services: string[], files: string[]): Promise<void> {
+    const record = this.store.get(name);
+    if (this.busy.has(name) || !record || record.status !== 'running') return;
+    try {
+      const file = path.resolve(repoRoot, record.composeFile);
+      const ids = lines(await compose(`sbx-${name}`, file, ['ps', '-q', ...services]));
+      if (ids.length === 0) return;
+      await docker(['restart', '-t', '2', ...ids]);
+      const shown = files.slice(0, 3).join(', ') + (files.length > 3 ? ` and ${files.length - 3} more` : '');
+      this.event(name, 'reload', `restarted ${services.join(', ')} after changes to ${shown}`);
+    } catch (err) {
+      this.event(name, 'warning', `reload failed: ${err instanceof Error ? err.message.split('\n')[0] : String(err)}`);
+    }
+  }
+
+  async redeploy(name: string): Promise<Operation> {
+    if (!NAME_RE.test(name)) throw new ApiError(400, 'invalid_name', `name ${NAME_HINT}`);
+    if (this.busy.has(name)) throw new ApiError(409, 'busy', `sandbox '${name}' has an operation in progress`);
+    const record = this.store.get(name);
+    if (!record) throw new ApiError(404, 'not_found', `sandbox '${name}' does not exist`);
+    if (!record.branch || !record.repo || !record.worktree) {
+      throw new ApiError(
+        400,
+        'no_branch',
+        record.mode === 'mount'
+          ? `'${name}' runs your working folder in live-code mode, so it already picks up saved changes`
+          : `'${name}' runs your working folder, not a branch; recreate it to pick up changes: sbx down ${name}, then sbx up ${name}`,
+      );
+    }
+    if (record.status !== 'running' && record.status !== 'failed') {
+      throw new ApiError(409, 'not_ready', `sandbox '${name}' is ${record.status}`);
+    }
+    if (!(await dockerAvailable())) {
+      throw new ApiError(503, 'docker_unavailable', 'Docker is not running; start Docker Desktop and retry');
+    }
+    const traefik = await findTraefik();
+    if (!traefik) {
+      throw new ApiError(503, 'platform_down', 'Traefik is not running; start it with: docker compose -f platform/docker-compose.yml up -d');
+    }
+    const resolved = await resolveBranch(record.repo, record.branch);
+    if (!resolved) {
+      throw new ApiError(400, 'unknown_branch', `branch '${record.branch}' no longer exists in ${record.repo}`);
+    }
+
+    this.busy.add(name);
+    this.store.update(name, { status: 'redeploying' });
+    const done = this.update(record, resolved.sha, traefik).finally(() => this.busy.delete(name));
+    return { record: { ...record, status: 'redeploying' }, done };
+  }
+
+  /** Moves a branch sandbox to a new commit, keeping its database. */
+  private async update(record: SandboxRecord, sha: string, traefik: string): Promise<void> {
+    const { name, branch } = record;
+    const project = `sbx-${name}`;
+    const short = sha.slice(0, 7);
+    try {
+      if (sha === record.commit && record.status === 'running') {
+        this.store.update(name, { status: 'running' });
+        this.event(name, 'ready', `already running the latest commit of ${branch} (${short})`);
+        return;
+      }
+      const subject = await commitSubject(record.repo!, sha);
+      this.event(name, 'checkout', `moving ${branch} from ${record.commit?.slice(0, 7) ?? '?'} to ${short} "${subject}"`);
+      await checkoutWorktree(path.resolve(repoRoot, record.worktree!), sha);
+
+      const loaded = loadSpec(path.resolve(repoRoot, record.specFile));
+      const r = renderSandbox(loaded, { name, branch: branch!, sha, depsHashes: dependencyHashes(loaded) });
+      const file = path.resolve(repoRoot, record.composeFile);
+      writeFileSync(file, r.yaml);
+
+      await this.buildImages(name, project, file, r.images);
+      // New migrations run before new code starts; the data itself is kept (no seed).
+      await this.runDataSteps(loaded, r, file, ['migrate']);
+
+      const repair = async () => {
+        const repaired = await repairNetworks(project, r.expectedNetworks);
+        if (repaired.length > 0) this.event(name, 'repaired', `reconnected ${repaired.join(', ')}`);
+      };
+      for (const wave of r.startWaves) {
+        this.event(name, 'start', `applying ${wave.join(', ')}`);
+        await compose(project, file, ['up', '-d', '--no-build', '--no-deps', ...wave]);
+        await repair();
+        await waitForHealthy({ project, composeFile: file, services: wave, timeoutMs: config.timeouts.healthyMs, onStall: repair });
+      }
+      if (r.edgeNetwork) {
+        if (await attachTraefik(traefik, r.edgeNetwork)) this.event(name, 'route', `attached traefik to ${r.edgeNetwork}`);
+        await waitForUrls(r.urls, config.traefikPort, config.timeouts.urlsMs);
+      }
+      await this.removeUnusedVolumes(name, r);
+
+      this.store.update(name, { status: 'running', error: null, commit: sha, urls: r.urls, mounts: r.mounts });
+      if (r.mounts.length > 0) this.watchers.start(name, r.mounts);
+      this.event(name, 'ready', `now running ${branch} at ${short}`);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.store.update(name, { status: 'failed', error: message });
+      this.event(name, 'failed', `redeploy failed: ${message}`);
+    }
+  }
+
+  /** Drops volumes a redeploy left behind, such as dependency volumes for an old lockfile. */
+  private async removeUnusedVolumes(name: string, r: RenderedSandbox): Promise<void> {
+    const wanted = new Set(Object.keys((r.compose.volumes as Record<string, unknown> | undefined) ?? {}).map((v) => `${r.project}_${v}`));
+    const existing = lines(await docker(['volume', 'ls', '-q', '--filter', `label=sbx.name=${name}`]));
+    const unused = existing.filter((v) => !wanted.has(v));
+    for (const volume of unused) await docker(['volume', 'rm', volume]).catch(() => undefined);
+    if (unused.length > 0) this.event(name, 'cleanup', `removed unused volume(s) ${unused.join(', ')}`);
+  }
 
   async list() {
     const counts = await containerCounts();
@@ -146,7 +291,8 @@ export class SandboxManager {
   }
 
   async create(input: CreateInput): Promise<Operation> {
-    const { name } = input;
+    const name = input.name ?? (input.branch ? nameFromBranch(input.branch) : undefined);
+    if (!name) throw new ApiError(400, 'invalid_request', 'a name is required unless a branch is given');
     if (!NAME_RE.test(name)) throw new ApiError(400, 'invalid_name', `name ${NAME_HINT}`);
     if (RESERVED_NAMES.has(name)) throw new ApiError(400, 'invalid_name', `'${name}' is reserved by the platform`);
     if (input.ttl !== undefined && !isDuration(input.ttl)) {
@@ -177,12 +323,28 @@ export class SandboxManager {
     }
 
     const specPath = path.resolve(repoRoot, input.spec ?? config.defaultSpec);
+    let checkout: { branch: string; sha: string; repo: string; worktree: string; subject: string } | null = null;
+    let loadPath = specPath;
+    if (input.branch) {
+      checkout = await this.checkOutBranch(name, specPath, input.branch);
+      loadPath = path.join(checkout.worktree, path.relative(checkout.repo, specPath));
+    }
+
     let loaded: LoadedSpec;
     let rendered: RenderedSandbox;
     try {
-      loaded = loadSpec(specPath);
-      rendered = renderSandbox(loaded, { name });
+      loaded = loadSpec(loadPath);
+      if (input.mode) {
+        loaded = { ...loaded, spec: { ...loaded.spec, build: { ...loaded.spec.build, mode: input.mode } } };
+      }
+      rendered = renderSandbox(loaded, {
+        name,
+        branch: checkout?.branch,
+        sha: checkout?.sha,
+        depsHashes: dependencyHashes(loaded),
+      });
     } catch (err) {
+      if (checkout) await removeWorktree(checkout.repo, checkout.worktree);
       if (err instanceof SpecError) throw new ApiError(400, 'invalid_spec', err.message, err.problems);
       if (err instanceof RenderError) throw new ApiError(400, 'unsupported_spec', err.message);
       throw err;
@@ -204,11 +366,63 @@ export class SandboxManager {
       urls: rendered.urls,
       error: null,
       expiresAt: new Date(Date.now() + parseDurationMs(ttl)).toISOString(),
+      branch: checkout?.branch ?? null,
+      commit: checkout?.sha ?? null,
+      mode: loaded.spec.build.mode,
+      repo: checkout?.repo ?? null,
+      worktree: checkout ? path.relative(repoRoot, checkout.worktree) : null,
+      mounts: rendered.mounts,
     });
-    this.event(name, 'created', `creating from ${record.specFile} (ttl ${ttl})`);
+    const mode = loaded.spec.build.mode === 'mount' ? ', live code' : '';
+    if (checkout) {
+      this.event(name, 'created', `creating from branch ${checkout.branch} (ttl ${ttl}${mode})`);
+      this.event(
+        name,
+        'checkout',
+        `checked out ${checkout.sha.slice(0, 7)} "${checkout.subject}" into ${record.worktree}`,
+      );
+    } else {
+      this.event(name, 'created', `creating from ${record.specFile} (ttl ${ttl}${mode})`);
+    }
 
     const done = this.provision(loaded, rendered, composeFile, traefik).finally(() => this.busy.delete(name));
     return { record, done };
+  }
+
+  /** Puts the branch's latest commit in .sbx/worktrees/<name>. */
+  private async checkOutBranch(name: string, specPath: string, branch: string) {
+    const top = await repoTop(path.dirname(specPath));
+    if (!top) {
+      throw new ApiError(400, 'not_a_repo', `${specPath} is not inside a git repository, so a branch can't be used`);
+    }
+    const repo = path.resolve(top);
+    const resolved = await resolveBranch(repo, branch);
+    if (!resolved) {
+      const branches = await localBranches(repo);
+      throw new ApiError(
+        400,
+        'unknown_branch',
+        `branch '${branch}' was not found in ${repo}, locally or on origin; local branches: ${branches.join(', ') || 'none'}`,
+      );
+    }
+    const worktree = path.join(config.worktreesDir, name);
+    await addWorktree(repo, worktree, resolved.sha);
+    return { branch, sha: resolved.sha, repo, worktree, subject: await commitSubject(repo, resolved.sha) };
+  }
+
+  /** Builds the images that don't exist yet; commit- and dependency-tagged images are reused as they are. */
+  private async buildImages(name: string, project: string, file: string, images: ImageToBuild[]): Promise<void> {
+    const missing: ImageToBuild[] = [];
+    for (const image of images) {
+      if (image.reusable && (await imageExists(image.tag))) {
+        this.event(name, 'build', `reusing ${image.tag} (already built)`);
+      } else {
+        missing.push(image);
+      }
+    }
+    if (missing.length === 0) return;
+    this.event(name, 'build', `building ${missing.map((i) => i.tag).join(', ')}`);
+    await compose(project, file, ['build', ...missing.map((i) => i.service)], { timeoutMs: config.timeouts.buildMs });
   }
 
   private async provision(loaded: LoadedSpec, r: RenderedSandbox, file: string, traefik: string): Promise<void> {
@@ -220,10 +434,7 @@ export class SandboxManager {
     };
 
     try {
-      if (r.buildServices.length > 0) {
-        this.event(name, 'build', `building images for ${r.buildServices.join(', ')}`);
-        await compose(project, file, ['build', ...r.buildServices], { timeoutMs: config.timeouts.buildMs });
-      }
+      await this.buildImages(name, project, file, r.images);
 
       // Services start wave by wave with --no-deps, so compose never blocks on dependency
       // health itself; that lets networks be repaired before anything waits on them.
@@ -237,7 +448,7 @@ export class SandboxManager {
         await waitForHealthy({ project, composeFile: file, services: wave, timeoutMs: config.timeouts.healthyMs, onStall: repair });
 
         if (!dataLoaded && dataService && wave.includes(dataService)) {
-          await this.loadData(loaded, r, file);
+          await this.runDataSteps(loaded, r, file, ['migrate', 'seed']);
           dataLoaded = true;
         }
       }
@@ -248,6 +459,7 @@ export class SandboxManager {
       }
 
       this.store.update(name, { status: 'running', error: null });
+      this.startWatching(name, r.mounts);
       this.event(name, 'ready', r.urls.length > 0 ? `ready at ${r.urls.map((u) => u.url).join(', ')}` : 'ready');
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -256,10 +468,15 @@ export class SandboxManager {
     }
   }
 
-  /** Runs migrate and seed in one-off containers of the rendered data runners, retrying once. */
-  private async loadData(loaded: LoadedSpec, r: RenderedSandbox, file: string): Promise<void> {
+  /** Runs data steps in one-off containers of the rendered data runners, retrying once. */
+  private async runDataSteps(
+    loaded: LoadedSpec,
+    r: RenderedSandbox,
+    file: string,
+    steps: ('migrate' | 'seed')[],
+  ): Promise<void> {
     const { name, project } = r;
-    for (const step of ['migrate', 'seed'] as const) {
+    for (const step of steps) {
       const definition = loaded.spec.data?.[step];
       if (!definition) continue;
       const runner = r.dataRunners[definition.service] ?? definition.service;
@@ -303,6 +520,12 @@ export class SandboxManager {
       createdAt: '',
       updatedAt: '',
       expiresAt: '',
+      branch: null,
+      commit: null,
+      mode: 'image',
+      repo: null,
+      worktree: null,
+      mounts: [],
     };
 
     const done = this.teardown(name, existing).finally(() => this.busy.delete(name));
@@ -310,6 +533,7 @@ export class SandboxManager {
   }
 
   private async teardown(name: string, existing: SandboxRecord | null): Promise<void> {
+    this.watchers.stop(name);
     try {
       const detached = await detachTraefik(name);
       if (detached.length > 0) this.event(name, 'route', `detached traefik from ${detached.join(', ')}`);
@@ -333,9 +557,17 @@ export class SandboxManager {
       const remaining = after.containers.length + after.networks.length + after.volumes.length;
       if (remaining > 0) throw new Error(`${remaining} resource(s) tagged sbx.name=${name} could not be removed`);
 
+      const worktree = existing?.worktree ? path.resolve(repoRoot, existing.worktree) : path.join(config.worktreesDir, name);
+      const hadWorktree = existsSync(worktree);
+      if (hadWorktree) await removeWorktree(existing?.repo ?? repoRoot, worktree);
+
       rmSync(path.join(config.sandboxesDir, name), { recursive: true, force: true });
       this.store.delete(name);
-      this.event(name, 'deleted', 'all containers, networks and volumes removed');
+      this.event(
+        name,
+        'deleted',
+        `all containers, networks and volumes removed${hadWorktree ? `, and the ${existing?.branch ?? 'branch'} checkout` : ''}`,
+      );
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       if (existing) this.store.update(name, { status: 'failed', error: message });

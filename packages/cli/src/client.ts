@@ -31,6 +31,11 @@ export interface Sandbox {
   error: string | null;
   createdAt: string;
   expiresAt: string;
+  /** Null when it runs the working folder. */
+  branch: string | null;
+  commit: string | null;
+  mode: 'image' | 'mount';
+  worktree: string | null;
 }
 
 export interface SandboxDetail extends Sandbox {
@@ -100,7 +105,9 @@ export const api = {
   health: () => request<Health>('GET', '/health'),
   list: () => request<Sandbox[]>('GET', '/sandboxes'),
   get: (name: string) => request<SandboxDetail>('GET', `/sandboxes/${enc(name)}`),
-  create: (body: { name: string; spec?: string; ttl?: string }) => request<Sandbox>('POST', '/sandboxes', body),
+  create: (body: { name?: string; spec?: string; ttl?: string; branch?: string; mode?: 'image' | 'mount' }) =>
+    request<Sandbox>('POST', '/sandboxes', body),
+  redeploy: (name: string) => request<Sandbox>('POST', `/sandboxes/${enc(name)}/redeploy`),
   remove: (name: string) => request<Sandbox>('DELETE', `/sandboxes/${enc(name)}`),
   events: (name: string, after: number) => request<SandboxEvent[]>('GET', `/sandboxes/${enc(name)}/events?after=${after}`),
 

@@ -2,7 +2,18 @@ import { execFile, spawn } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { api, ApiFailure, ControllerDown, controllerUrl, type Sandbox, type SandboxEvent, type SandboxUrl } from './client';
-import { eventLine, expiresIn, formatCount, formatDuration, formatElapsed, primaryUrl, stateHint, table } from './format';
+import { nameFromBranch } from '@sbx/shared';
+import {
+  eventLine,
+  expiresIn,
+  formatCount,
+  formatDuration,
+  formatElapsed,
+  primaryUrl,
+  sourceOf,
+  stateHint,
+  table,
+} from './format';
 
 export const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 
@@ -13,7 +24,8 @@ const out = (text = '') => process.stdout.write(text + '\n');
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function printUrls(urls: SandboxUrl[]) {
-  for (const u of urls) out(`  ${u.url.padEnd(34)} ${u.service}`);
+  const width = Math.max(0, ...urls.map((u) => u.url.length));
+  for (const u of urls) out(`  ${u.url.padEnd(width)}  ${u.service}`);
 }
 
 /** Leaves the controller working in the background if the user presses Ctrl+C while watching. */
@@ -63,19 +75,30 @@ async function lastEventId(name: string): Promise<number> {
 export interface UpOptions {
   spec?: string;
   ttl?: string;
+  branch?: string;
+  /** Live-code mode regardless of the spec's build.mode. */
+  live: boolean;
   detach: boolean;
 }
 
-export async function up(name: string, opts: UpOptions): Promise<number> {
+export async function up(givenName: string | undefined, opts: UpOptions): Promise<number> {
   const started = Date.now();
+  const name = givenName ?? nameFromBranch(opts.branch!);
   let record;
   try {
-    record = await api.create({ name, spec: opts.spec ? path.resolve(opts.spec) : undefined, ttl: opts.ttl });
+    record = await api.create({
+      name,
+      spec: opts.spec ? path.resolve(opts.spec) : undefined,
+      ttl: opts.ttl,
+      branch: opts.branch,
+      mode: opts.live ? 'mount' : undefined,
+    });
   } catch (err) {
     if (err instanceof ApiFailure && err.code === 'exists') {
       const existing = await api.get(name);
       if (existing.state === 'running') {
-        out(`${name} is already running (expires ${expiresIn(existing.expiresAt)})`);
+        out(`${name} is already running ${sourceOf(existing)} (expires ${expiresIn(existing.expiresAt)})`);
+        if (existing.branch) out(`  to move it to the branch's latest commit: sbx redeploy ${name}`);
         printUrls(existing.urls);
         return 0;
       }
@@ -96,7 +119,7 @@ export async function up(name: string, opts: UpOptions): Promise<number> {
     throw err;
   }
 
-  out(`creating ${name} (expires ${expiresIn(record.expiresAt)})`);
+  out(`creating ${name} from ${sourceOf(record)} (expires ${expiresIn(record.expiresAt)})`);
   if (opts.detach) {
     out(`running in the background; check on it with: sbx status ${name}`);
     return 0;
@@ -114,6 +137,25 @@ async function follow(name: string, record: Sandbox, started: number): Promise<n
     return 0;
   }
   out(`${name} failed to start`);
+  out(`  ${stateHint({ name, state: 'failed' })}`);
+  return 1;
+}
+
+export async function redeploy(name: string): Promise<number> {
+  const after = await lastEventId(name);
+  const started = Date.now();
+  const record = await api.redeploy(name);
+  out(`redeploying ${name}: checking ${record.branch} for new commits (now at ${record.commit?.slice(0, 7)})`);
+  onInterrupt(`stopped watching; '${name}' is still redeploying in the background. Check on it with: sbx status ${name}`);
+
+  const end = await watch(name, after, CREATE_END, started);
+  out();
+  if (end.type === 'ready') {
+    out(`${name} is up to date (took ${formatElapsed(Date.now() - started)})`);
+    printUrls(record.urls);
+    return 0;
+  }
+  out(`redeploying ${name} failed`);
   out(`  ${stateHint({ name, state: 'failed' })}`);
   return 1;
 }
@@ -143,11 +185,12 @@ export async function ls(): Promise<number> {
   }
   out(
     table(
-      ['NAME', 'STATE', 'CONTAINERS', 'URL', 'EXPIRES'],
+      ['NAME', 'STATE', 'CONTAINERS', 'SOURCE', 'URL', 'EXPIRES'],
       sandboxes.map((s) => [
         s.name,
         s.state,
         formatCount(s.containersUp),
+        sourceOf(s),
         primaryUrl(s.name, s.urls)?.url ?? '-',
         expiresIn(s.expiresAt),
       ]),
@@ -168,6 +211,7 @@ export async function status(name: string): Promise<number> {
   const s = await api.get(name);
   out(`${s.name}  (app: ${s.app})`);
   out(`  state      ${s.state}, ${formatCount(s.containersUp)} containers running`);
+  out(`  source     ${sourceOf(s)}${s.worktree ? `, checked out in ${s.worktree}` : ''}`);
   if (s.urls.length > 0) {
     out(`  urls       ${s.urls[0]!.url}`);
     for (const u of s.urls.slice(1)) out(`             ${u.url}`);

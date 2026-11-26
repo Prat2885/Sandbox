@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
@@ -47,7 +48,7 @@ describe('rendering demo-shop as sandbox "alpha"', () => {
     expect(s.api?.build?.context).toBe(path.dirname(demo.file));
     expect(s.db?.image).toBe('postgres:16-alpine');
     expect(s.db?.build).toBeUndefined();
-    expect(r.buildServices).toEqual(['api', 'worker']);
+    expect(r.images.map((i) => i.service)).toEqual(['api']);
   });
 
   it('routes the primary service and exposed mock through Traefik', () => {
@@ -204,8 +205,53 @@ services:
     expect(() => renderSandbox(loaded, { name: 'x' })).toThrow(/loop: a, b/);
   });
 
-  it('rejects build mode mount until it is implemented', () => {
-    const loaded = inline('version: 1\nname: app\nbuild:\n  mode: mount\nservices:\n  web:\n    image: nginx:alpine\n');
-    expect(() => renderSandbox(loaded, { name: 'x' })).toThrow(/mount.*Phase 7/);
+});
+
+describe('branch and live-code rendering', () => {
+  const sha = '0b5b23d6a1c2e3f4a5b6c7d8e9f0a1b2c3d4e5f6';
+
+  it('tags images with the commit and marks them reusable for branch sandboxes', () => {
+    const r = renderSandbox(demo, { name: 'feature-x', branch: 'feature/x', sha });
+    expect(r.images).toEqual([
+      { tag: 'sbx/demo-shop:0b5b23d6a1c2', service: 'api', services: ['api', 'worker'], reusable: true },
+    ]);
+    expect(services(r).api?.environment).toMatchObject({ GIT_BRANCH: 'feature/x', GIT_SHA: sha });
+    expect(r.mounts).toEqual([]);
+  });
+
+  it('always rebuilds the :dev image of the working folder', () => {
+    expect(renderSandbox(demo, { name: 'alpha' }).images[0]).toMatchObject({ tag: 'sbx/demo-shop:dev', reusable: false });
+  });
+
+  describe('mount mode', () => {
+    const mountSpec = parseSpec(
+      readFileSync(demo.file, 'utf8').replace('mode: image', 'mode: mount'),
+      demo.file,
+    );
+    const context = path.dirname(demo.file);
+    const r = renderSandbox({ ...demo, spec: mountSpec }, { name: 'live', depsHashes: { [context]: 'abcdef123456' } });
+    const s = services(r) as Record<string, Service & { volumes?: unknown[] }>;
+
+    it('tags the image by dependency fingerprint instead of commit', () => {
+      expect(r.images[0]).toMatchObject({ tag: 'sbx/demo-shop:deps-abcdef123456', reusable: true });
+    });
+
+    it('mounts the source and keeps node_modules from the image', () => {
+      expect(s.api?.volumes).toEqual([
+        { type: 'bind', source: context, target: '/app' },
+        { type: 'volume', source: 'deps-0-0-abcdef12', target: '/app/node_modules' },
+      ]);
+      expect(s.worker?.volumes).toEqual(s.api?.volumes);
+      expect(s.db?.volumes).toEqual(['db-data:/var/lib/postgresql/data']);
+      expect(r.compose.volumes).toMatchObject({ 'deps-0-0-abcdef12': { labels: { 'sbx.name': 'live' } } });
+    });
+
+    it('reports which folders to watch and which services to restart', () => {
+      expect(r.mounts).toEqual([{ source: context, services: ['api', 'worker'] }]);
+    });
+
+    it('gives the data runner the same mounts, so migrations come from the live code', () => {
+      expect(s['sbx-data-api']?.volumes).toEqual(s.api?.volumes);
+    });
   });
 });

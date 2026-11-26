@@ -11,6 +11,8 @@ export const config = {
   stateDir,
   stateDb: path.join(stateDir, 'state.db'),
   sandboxesDir: path.join(stateDir, 'sandboxes'),
+  /** One git worktree per branch sandbox. */
+  worktreesDir: path.join(stateDir, 'worktrees'),
   /** Spec used when a create request doesn't name one; relative to the repo root. */
   defaultSpec: process.env.SBX_SPEC ?? 'examples/demo-shop/sandbox.yaml',
   /** Port Traefik listens on (platform/docker-compose.yml). */

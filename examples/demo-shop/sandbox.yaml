@@ -8,7 +8,10 @@ name: demo-shop
 primary: api
 
 build:
-  mode: image          # image = build a real image per sandbox | mount = run source from the branch checkout
+  mode: image          # image = a real image per commit | mount = live code: source mounted, restarted on save
+  # mount:             # mount mode only (these are the defaults)
+  #   target: /app
+  #   keep: [/app/node_modules]
 
 services:
   db:

@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { loadSpec, parseSpec, SpecError } from '../src/index';
+import { loadSpec, NAME_RE, nameFromBranch, parseSpec, SpecError } from '../src/index';
 import { parseDurationMs, parseMemoryMb } from '../src/units';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
@@ -51,6 +51,33 @@ describe('defaults', () => {
     expect(spec.services.web?.env).toEqual({});
     expect(spec.services.web?.depends_on).toEqual([]);
     expect(spec.mocks).toEqual({});
+    expect(spec.build.mount).toEqual({ target: '/app', keep: ['/app/node_modules'] });
+  });
+});
+
+describe('mount settings', () => {
+  it('accepts custom mount folders', () => {
+    const spec = parseSpec(`${minimal}build:\n  mode: mount\n  mount:\n    target: /srv\n    keep: [/srv/vendor]\n`);
+    expect(spec.build).toEqual({ mode: 'mount', mount: { target: '/srv', keep: ['/srv/vendor'] } });
+  });
+
+  it('rejects kept folders outside the mount target', () => {
+    expect(problemsOf(`${minimal}build:\n  mount:\n    target: /srv\n    keep: [/app/node_modules]\n`)).toContain(
+      'build.mount.keep.0: must be inside the mount target /srv',
+    );
+  });
+});
+
+describe('nameFromBranch', () => {
+  it.each([
+    ['feature/discounts', 'feature-discounts'],
+    ['Feature/Big_Change.v2', 'feature-big-change-v2'],
+    ['123-hotfix', 'b-123-hotfix'],
+    ['dependabot/npm_and_yarn/express-5.1.0-and-more-stuff', 'dependabot-npm-and-yarn-expres'],
+    ['main', 'main'],
+  ])('%s -> %s', (branch, name) => {
+    expect(nameFromBranch(branch)).toBe(name);
+    expect(name).toMatch(NAME_RE);
   });
 });
 

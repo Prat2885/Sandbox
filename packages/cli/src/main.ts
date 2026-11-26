@@ -1,12 +1,15 @@
 import { parseArgs, type ParseArgsConfig } from 'node:util';
 import { ApiFailure, ControllerDown } from './client';
-import { doctor, down, logs, ls, open, repoRoot, status, up } from './commands';
+import { doctor, down, logs, ls, open, redeploy, repoRoot, status, up } from './commands';
 
 const HELP = `sbx: throwaway copies of your app, one per name
 
 usage: sbx <command> [arguments]
 
-  up <name> [--ttl 4h] [--spec file] [-d]   create a sandbox and show progress (-d: don't wait)
+  up <name> [--ttl 4h] [--spec file] [-d]   create a sandbox from the working folder (-d: don't wait)
+  up [name] --branch <branch>                create one from a git branch's latest commit
+  up <name> --live                           live code: mount the source, restart on every save
+  redeploy <name>                            move a branch sandbox to the branch's newest commit
   ls                                         list sandboxes
   status <name>                              URLs, containers and recent events of one sandbox
   logs <name> [service] [-f] [--tail 100]    show logs (-f: keep following)
@@ -17,6 +20,8 @@ usage: sbx <command> [arguments]
 
 examples
   sbx up alpha
+  sbx up --branch feature/discounts      (named feature-discounts)
+  sbx redeploy feature-discounts
   sbx logs alpha api -f
   sbx down alpha`;
 
@@ -32,12 +37,29 @@ interface Command {
 
 const commands: Record<string, Command> = {
   up: {
-    usage: 'sbx up <name> [--ttl 4h] [--spec path/to/sandbox.yaml] [-d|--detach]',
-    options: { ttl: { type: 'string' }, spec: { type: 'string' }, detach: { type: 'boolean', short: 'd' } },
-    positionals: [1, 1],
-    run: ([name], v) =>
-      up(name!, { ttl: v.ttl as string | undefined, spec: v.spec as string | undefined, detach: Boolean(v.detach) }),
+    usage:
+      'sbx up <name> | sbx up [name] --branch <branch>   [--live] [--ttl 4h] [--spec path/to/sandbox.yaml] [-d|--detach]',
+    options: {
+      ttl: { type: 'string' },
+      spec: { type: 'string' },
+      branch: { type: 'string', short: 'b' },
+      live: { type: 'boolean' },
+      detach: { type: 'boolean', short: 'd' },
+    },
+    positionals: [0, 1],
+    run: ([name], v) => {
+      const branch = v.branch as string | undefined;
+      if (!name && !branch) throw new UsageError('give a sandbox name, or --branch to name it after the branch');
+      return up(name, {
+        ttl: v.ttl as string | undefined,
+        spec: v.spec as string | undefined,
+        branch,
+        live: Boolean(v.live),
+        detach: Boolean(v.detach),
+      });
+    },
   },
+  redeploy: { usage: 'sbx redeploy <name>', positionals: [1, 1], run: ([name]) => redeploy(name!) },
   ls: { usage: 'sbx ls', positionals: [0, 0], run: () => ls() },
   status: { usage: 'sbx status <name>', positionals: [1, 1], run: ([name]) => status(name!) },
   logs: {

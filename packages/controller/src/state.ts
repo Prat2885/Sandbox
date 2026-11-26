@@ -1,9 +1,10 @@
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import Database from 'better-sqlite3';
-import type { SandboxUrl } from './render';
+import type { SandboxUrl, SourceMount } from './render';
 
-export type SandboxStatus = 'creating' | 'running' | 'failed' | 'deleting';
+export type SandboxStatus = 'creating' | 'running' | 'failed' | 'deleting' | 'redeploying';
+export type BuildMode = 'image' | 'mount';
 
 export interface SandboxRecord {
   name: string;
@@ -16,7 +17,19 @@ export interface SandboxRecord {
   createdAt: string;
   updatedAt: string;
   expiresAt: string;
+  /** Null when the sandbox runs the working folder instead of a branch. */
+  branch: string | null;
+  commit: string | null;
+  mode: BuildMode;
+  /** Git repo the branch comes from. */
+  repo: string | null;
+  /** Folder the branch is checked out into (relative to the repo root of the platform). */
+  worktree: string | null;
+  /** Mount mode: host folders mounted into containers, watched for edits. */
+  mounts: SourceMount[];
 }
+
+type Updatable = Pick<SandboxRecord, 'status' | 'urls' | 'error' | 'commit' | 'specFile' | 'mounts'>;
 
 export interface SandboxEvent {
   id: number;
@@ -37,9 +50,31 @@ interface SandboxRow {
   created_at: string;
   updated_at: string;
   expires_at: string;
+  branch: string | null;
+  commit_sha: string | null;
+  mode: BuildMode;
+  repo: string | null;
+  worktree: string | null;
+  mounts: string;
 }
 
+/** Columns added after the first release, created on existing databases at startup. */
+const ADDED_COLUMNS: Record<string, string> = {
+  branch: 'TEXT',
+  commit_sha: 'TEXT',
+  mode: "TEXT NOT NULL DEFAULT 'image'",
+  repo: 'TEXT',
+  worktree: 'TEXT',
+  mounts: "TEXT NOT NULL DEFAULT '[]'",
+};
+
 const toRecord = (row: SandboxRow): SandboxRecord => ({
+  branch: row.branch,
+  commit: row.commit_sha,
+  mode: row.mode,
+  repo: row.repo,
+  worktree: row.worktree,
+  mounts: JSON.parse(row.mounts) as SourceMount[],
   name: row.name,
   app: row.app,
   specFile: row.spec_file,
@@ -81,6 +116,12 @@ export class StateStore {
       );
       CREATE INDEX IF NOT EXISTS events_sandbox_idx ON events (sandbox, id);
     `);
+    const existing = new Set(
+      (this.db.prepare(`PRAGMA table_info(sandboxes)`).all() as { name: string }[]).map((c) => c.name),
+    );
+    for (const [column, type] of Object.entries(ADDED_COLUMNS)) {
+      if (!existing.has(column)) this.db.exec(`ALTER TABLE sandboxes ADD COLUMN ${column} ${type}`);
+    }
   }
 
   insert(record: Omit<SandboxRecord, 'createdAt' | 'updatedAt'>): SandboxRecord {
@@ -89,20 +130,34 @@ export class StateStore {
     this.db.prepare(`DELETE FROM events WHERE sandbox = ?`).run(record.name);
     this.db
       .prepare(
-        `INSERT INTO sandboxes (name, app, spec_file, compose_file, status, urls, error, created_at, updated_at, expires_at)
-         VALUES (@name, @app, @specFile, @composeFile, @status, @urls, @error, @now, @now, @expiresAt)`,
+        `INSERT INTO sandboxes (name, app, spec_file, compose_file, status, urls, error, created_at, updated_at,
+                                expires_at, branch, commit_sha, mode, repo, worktree, mounts)
+         VALUES (@name, @app, @specFile, @composeFile, @status, @urls, @error, @now, @now,
+                 @expiresAt, @branch, @commit, @mode, @repo, @worktree, @mounts)`,
       )
-      .run({ ...record, urls: JSON.stringify(record.urls), now });
+      .run({ ...record, urls: JSON.stringify(record.urls), mounts: JSON.stringify(record.mounts), now });
     return this.get(record.name)!;
   }
 
-  update(name: string, patch: Partial<Pick<SandboxRecord, 'status' | 'urls' | 'error'>>): void {
+  update(name: string, patch: Partial<Updatable>): void {
     const current = this.get(name);
     if (!current) return;
     const next = { ...current, ...patch };
     this.db
-      .prepare(`UPDATE sandboxes SET status = ?, urls = ?, error = ?, updated_at = ? WHERE name = ?`)
-      .run(next.status, JSON.stringify(next.urls), next.error, new Date().toISOString(), name);
+      .prepare(
+        `UPDATE sandboxes SET status = ?, urls = ?, error = ?, commit_sha = ?, spec_file = ?, mounts = ?, updated_at = ?
+         WHERE name = ?`,
+      )
+      .run(
+        next.status,
+        JSON.stringify(next.urls),
+        next.error,
+        next.commit,
+        next.specFile,
+        JSON.stringify(next.mounts),
+        new Date().toISOString(),
+        name,
+      );
   }
 
   get(name: string): SandboxRecord | null {
@@ -142,7 +197,7 @@ export class StateStore {
   /** Marks operations that were in progress when the controller stopped as failed. */
   markInterrupted(): string[] {
     const rows = this.db
-      .prepare(`SELECT name, status FROM sandboxes WHERE status IN ('creating', 'deleting')`)
+      .prepare(`SELECT name, status FROM sandboxes WHERE status IN ('creating', 'deleting', 'redeploying')`)
       .all() as { name: string; status: SandboxStatus }[];
     for (const row of rows) {
       this.update(row.name, { status: 'failed', error: `controller stopped while ${row.status}` });

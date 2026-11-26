@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { eventLine, expiresIn, formatCount, formatDuration, formatElapsed, primaryUrl, stateHint, table } from '../src/format';
+import { eventLine, expiresIn, formatCount, formatDuration, formatElapsed, primaryUrl, sourceOf, stateHint, table } from '../src/format';
 
 describe('formatDuration', () => {
   it.each([
@@ -64,6 +64,14 @@ describe('eventLine', () => {
     expect(eventLine('   +5s', 'failed', 'api exited\n  boom\n\n  at x')).toBe(
       ['   +5s  failed    api exited', '                     boom', '                     at x'].join('\n'),
     );
+  });
+});
+
+describe('sourceOf', () => {
+  it('describes where the code comes from', () => {
+    expect(sourceOf({ branch: null, commit: null, mode: 'image' })).toBe('working folder');
+    expect(sourceOf({ branch: null, commit: null, mode: 'mount' })).toBe('working folder (live)');
+    expect(sourceOf({ branch: 'feature/x', commit: '0b5b23d6a1c2e3f4', mode: 'image' })).toBe('feature/x @ 0b5b23d');
   });
 });
 
