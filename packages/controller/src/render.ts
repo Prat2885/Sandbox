@@ -1,16 +1,64 @@
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { stringify } from 'yaml';
 import {
   DEFAULT_SERVICE_MEMORY,
   MOCK_DEFAULT_MEMORY,
   type LoadedSpec,
+  type MockSpec,
   type MockType,
   type ServiceSpec,
 } from '@sbx/shared';
 
-/** Images the platform supplies for each mock type. Missing types aren't supported yet. */
-export const MOCK_IMAGES: Partial<Record<MockType, { image: string; port: number }>> = {
-  mailpit: { image: 'axllent/mailpit:v1.21', port: 8025 },
+/** The platform's WireMock-compatible mock server, mounted into a stock Node image. */
+export const HTTP_MOCK_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../platform/http-mock');
+
+interface MockImage {
+  image: string;
+  port: number;
+  /** Path checked through Traefik when the mock is exposed. */
+  probePath: string;
+  /** Health check run inside the container; dependents wait for it. */
+  healthcheck?: string[];
+  /** Where the spec's stubs folder is mounted. */
+  stubsTarget?: string;
+  command?: string[];
+  environment?: (mock: MockSpec, name: string) => Record<string, string>;
+  /** Extra bind mounts: host path -> container path. */
+  binds?: Record<string, string>;
+}
+
+export const MOCK_IMAGES: Record<MockType, MockImage> = {
+  mailpit: { image: 'axllent/mailpit:v1.21', port: 8025, probePath: '/' },
+  'http-mock': {
+    image: 'node:20-alpine',
+    port: 8080,
+    probePath: '/__admin/health',
+    healthcheck: ['wget', '-qO-', 'http://localhost:8080/__admin/health'],
+    stubsTarget: '/stubs',
+    command: ['node', '/sbx-mock/server.mjs'],
+    environment: (_mock, name) => ({ STUBS_DIR: '/stubs', PORT: '8080', MOCK_NAME: name }),
+    binds: { [HTTP_MOCK_DIR]: '/sbx-mock' },
+  },
+  wiremock: {
+    image: 'wiremock/wiremock:3.9.1',
+    port: 8080,
+    probePath: '/__admin/health',
+    stubsTarget: '/home/wiremock/mappings',
+    command: ['--disable-banner'],
+  },
+  localstack: {
+    image: 'localstack/localstack:3.8',
+    port: 4566,
+    probePath: '/_localstack/health',
+    healthcheck: ['curl', '-sf', 'http://localhost:4566/_localstack/health'],
+    environment: (mock) => ({
+      ...(mock.services ? { SERVICES: mock.services.join(',') } : {}),
+      // No internet in a sandbox: skip the certificate download and usage reporting.
+      SKIP_SSL_CERT_DOWNLOAD: '1',
+      DISABLE_EVENTS: '1',
+    }),
+  },
 };
 
 export interface SandboxUrl {
@@ -186,11 +234,10 @@ export function renderSandbox(loaded: LoadedSpec, opts: RenderOptions): Rendered
       }
     }
 
+    const hasHealthcheck = (dep: string) =>
+      Boolean(spec.services[dep]?.healthcheck ?? (spec.mocks[dep] && MOCK_IMAGES[spec.mocks[dep].type].healthcheck));
     const dependsOn = Object.fromEntries(
-      svc.depends_on.map((dep) => [
-        dep,
-        { condition: spec.services[dep]?.healthcheck ? 'service_healthy' : 'service_started' },
-      ]),
+      svc.depends_on.map((dep) => [dep, { condition: hasHealthcheck(dep) ? 'service_healthy' : 'service_started' }]),
     );
 
     for (const volume of Object.keys(svc.volumes)) {
@@ -226,22 +273,31 @@ export function renderSandbox(loaded: LoadedSpec, opts: RenderOptions): Rendered
 
   for (const [mockName, mock] of Object.entries(spec.mocks)) {
     const supplied = MOCK_IMAGES[mock.type];
-    if (!supplied) {
-      throw new RenderError(
-        `mock '${mockName}' uses type '${mock.type}', which is not supported yet (planned for Phase 9)`,
-      );
+    const binds = Object.entries(supplied.binds ?? {}).map(([source, target]) => ({ source, target }));
+    if (mock.stubs && supplied.stubsTarget) {
+      binds.push({ source: path.resolve(dir, mock.stubs), target: supplied.stubsTarget });
     }
-    services[mockName] = {
+    const environment = supplied.environment?.(mock, mockName);
+    services[mockName] = compact({
       image: supplied.image,
+      command: supplied.command,
+      environment: environment ? escapeValues(environment) : undefined,
+      volumes:
+        binds.length > 0
+          ? binds.map((b) => ({ type: 'bind', source: escape(b.source), target: b.target, read_only: true }))
+          : undefined,
+      healthcheck: supplied.healthcheck
+        ? { test: ['CMD', ...supplied.healthcheck], interval: '3s', timeout: '3s', retries: 40, start_period: '3s' }
+        : undefined,
       networks: networksFor(mockName, mock.expose),
       labels: {
         ...baseLabels,
         'sbx.service': mockName,
         'sbx.mock': mock.type,
-        ...(mock.expose ? routingLabels(mockName, supplied.port, '/') : {}),
+        ...(mock.expose ? routingLabels(mockName, supplied.port, supplied.probePath) : {}),
       },
       mem_limit: MOCK_DEFAULT_MEMORY[mock.type],
-    };
+    });
   }
 
   // Data steps get their own single-network service: Compose 2.24 can drop one of a
@@ -264,12 +320,14 @@ export function renderSandbox(loaded: LoadedSpec, opts: RenderOptions): Rendered
   }
 
   const edgeNetwork = urls.length > 0 ? edgeName : null;
+  // Internal networks have no route out: containers reach each other and Traefik reaches them, nothing else.
+  const internal = spec.network.internet ? {} : { internal: true };
   const compose = compact({
     name: project,
     services,
     networks: {
-      default: { labels: baseLabels },
-      ...(edgeNetwork ? { edge: { name: edgeNetwork, labels: { ...baseLabels, 'sbx.role': 'edge' } } } : {}),
+      default: { ...internal, labels: baseLabels },
+      ...(edgeNetwork ? { edge: { name: edgeNetwork, ...internal, labels: { ...baseLabels, 'sbx.role': 'edge' } } } : {}),
     },
     volumes: Object.keys(volumes).length > 0 ? volumes : undefined,
   });

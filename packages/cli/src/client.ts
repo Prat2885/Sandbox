@@ -43,6 +43,26 @@ export interface SandboxDetail extends Sandbox {
   events: SandboxEvent[];
 }
 
+export interface MockActivity {
+  name: string;
+  type: string;
+  stubs: string | null;
+  url: string | null;
+  running: boolean;
+  stubCount: number | null;
+  problems: string[];
+  requests: { at: string; method: string; url: string; status: number | null; stub: string | null }[];
+  emails: { at: string; to: string[]; subject: string }[];
+  emailTotal: number | null;
+  error: string | null;
+}
+
+export interface SnapshotList {
+  resetPoint: { bytes: number; takenAt: string | null } | null;
+  snapshots: { label: string; bytes: number; takenAt: string | null }[];
+  limit: number;
+}
+
 export interface Health {
   status: string;
   docker: boolean;
@@ -108,6 +128,14 @@ export const api = {
   create: (body: { name?: string; spec?: string; ttl?: string; branch?: string; mode?: 'image' | 'mount' }) =>
     request<Sandbox>('POST', '/sandboxes', body),
   redeploy: (name: string) => request<Sandbox>('POST', `/sandboxes/${enc(name)}/redeploy`),
+  reset: (name: string) => request<Sandbox>('POST', `/sandboxes/${enc(name)}/reset`),
+  mocks: (name: string) => request<MockActivity[]>('GET', `/sandboxes/${enc(name)}/mocks`),
+  snapshots: (name: string) => request<SnapshotList>('GET', `/sandboxes/${enc(name)}/snapshots`),
+  snapshot: (name: string, label: string) => request<Sandbox>('POST', `/sandboxes/${enc(name)}/snapshots`, { label }),
+  restore: (name: string, label: string) =>
+    request<Sandbox>('POST', `/sandboxes/${enc(name)}/snapshots/${enc(label)}/restore`),
+  deleteSnapshot: (name: string, label: string) =>
+    request<{ deleted: string }>('DELETE', `/sandboxes/${enc(name)}/snapshots/${enc(label)}`),
   remove: (name: string) => request<Sandbox>('DELETE', `/sandboxes/${enc(name)}`),
   events: (name: string, after: number) => request<SandboxEvent[]>('GET', `/sandboxes/${enc(name)}/events?after=${after}`),
 

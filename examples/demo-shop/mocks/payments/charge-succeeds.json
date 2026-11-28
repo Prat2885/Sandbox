@@ -1,0 +1,18 @@
+{
+  "name": "charge succeeds",
+  "priority": 10,
+  "request": {
+    "method": "POST",
+    "urlPath": "/charge"
+  },
+  "response": {
+    "status": 200,
+    "jsonBody": {
+      "id": "ch_mock_{{randomValue length=14 type='ALPHANUMERIC'}}",
+      "status": "succeeded",
+      "amount_cents": "{{jsonPath request.body '$.amount_cents'}}",
+      "currency": "{{jsonPath request.body '$.currency'}}"
+    },
+    "transformers": ["response-template"]
+  }
+}

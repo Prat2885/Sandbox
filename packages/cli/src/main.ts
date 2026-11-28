@@ -1,6 +1,23 @@
 import { parseArgs, type ParseArgsConfig } from 'node:util';
 import { ApiFailure, ControllerDown } from './client';
-import { doctor, down, logs, ls, open, redeploy, repoRoot, status, up } from './commands';
+import {
+  deleteSnapshot,
+  doctor,
+  down,
+  exec,
+  logs,
+  ls,
+  mocks,
+  open,
+  redeploy,
+  repoRoot,
+  reset,
+  restore,
+  snapshot,
+  snapshots,
+  status,
+  up,
+} from './commands';
 
 const HELP = `sbx: throwaway copies of your app, one per name
 
@@ -10,9 +27,15 @@ usage: sbx <command> [arguments]
   up [name] --branch <branch>                create one from a git branch's latest commit
   up <name> --live                           live code: mount the source, restart on every save
   redeploy <name>                            move a branch sandbox to the branch's newest commit
+  reset <name>                               put the database back to freshly seeded data
+  snapshot <name> <label> [--delete]         save the database as <label> (--delete: remove it)
+  restore <name> <label>                     put the database back to a saved snapshot
+  snapshots <name>                           list a sandbox's snapshots
   ls                                         list sandboxes
   status <name>                              URLs, containers and recent events of one sandbox
   logs <name> [service] [-f] [--tail 100]    show logs (-f: keep following)
+  mocks <name>                               what the app sent to its fake services (payments, email)
+  exec <name> <service> [-- command]         run a command in a container (default: a shell)
   open <name> [service]                      open the sandbox in the browser
   down <name>                                delete a sandbox and everything it created
   doctor                                     check Docker, Traefik and the controller
@@ -22,7 +45,11 @@ examples
   sbx up alpha
   sbx up --branch feature/discounts      (named feature-discounts)
   sbx redeploy feature-discounts
+  sbx snapshot alpha before-checkout
+  sbx restore alpha before-checkout
   sbx logs alpha api -f
+  sbx mocks alpha
+  sbx exec alpha api -- wget -qO- https://example.com   (fails: sandboxes have no internet)
   sbx down alpha`;
 
 class UsageError extends Error {}
@@ -32,6 +59,8 @@ interface Command {
   options?: ParseArgsConfig['options'];
   /** [min, max] positional arguments. */
   positionals: [number, number];
+  /** Skip option parsing and pass the arguments through as-is (for commands that wrap another command). */
+  raw?: boolean;
   run(args: string[], values: Record<string, string | boolean | undefined>): Promise<number>;
 }
 
@@ -60,6 +89,15 @@ const commands: Record<string, Command> = {
     },
   },
   redeploy: { usage: 'sbx redeploy <name>', positionals: [1, 1], run: ([name]) => redeploy(name!) },
+  reset: { usage: 'sbx reset <name>', positionals: [1, 1], run: ([name]) => reset(name!) },
+  snapshot: {
+    usage: 'sbx snapshot <name> <label> [--delete]',
+    options: { delete: { type: 'boolean' } },
+    positionals: [2, 2],
+    run: ([name, label], v) => (v.delete ? deleteSnapshot(name!, label!) : snapshot(name!, label!)),
+  },
+  restore: { usage: 'sbx restore <name> <label>', positionals: [2, 2], run: ([name, label]) => restore(name!, label!) },
+  snapshots: { usage: 'sbx snapshots <name>', positionals: [1, 1], run: ([name]) => snapshots(name!) },
   ls: { usage: 'sbx ls', positionals: [0, 0], run: () => ls() },
   status: { usage: 'sbx status <name>', positionals: [1, 1], run: ([name]) => status(name!) },
   logs: {
@@ -71,6 +109,13 @@ const commands: Record<string, Command> = {
       if (!Number.isInteger(tail) || tail < 1) throw new UsageError('--tail must be a whole number above 0');
       return logs(name!, service, { follow: Boolean(v.follow), tail });
     },
+  },
+  mocks: { usage: 'sbx mocks <name>', positionals: [1, 1], run: ([name]) => mocks(name!) },
+  exec: {
+    usage: 'sbx exec <name> <service> [-- command [args...]]',
+    positionals: [2, Infinity],
+    raw: true,
+    run: ([name, service, ...command]) => exec(name!, service!, command[0] === '--' ? command.slice(1) : command),
   },
   open: { usage: 'sbx open <name> [service]', positionals: [1, 2], run: ([name, service]) => open(name!, service) },
   down: { usage: 'sbx down <name>', positionals: [1, 1], run: ([name]) => down(name!) },
@@ -110,6 +155,12 @@ async function main(argv: string[]): Promise<number> {
   }
   const command = commands[name];
   if (!command) throw new UsageError(`unknown command '${name}'; run sbx help`);
+  if (command.raw) {
+    if (rest.length < command.positionals[0] || rest[0] === '--help' || rest[0] === '-h') {
+      throw new UsageError(`usage: ${command.usage}`);
+    }
+    return command.run(rest, {});
+  }
 
   let parsed;
   try {

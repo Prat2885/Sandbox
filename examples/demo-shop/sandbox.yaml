@@ -35,9 +35,10 @@ services:
     env:
       PORT: 3000
       DATABASE_URL: postgres://app:app@db:5432/app
+      PAYMENTS_BASE_URL: http://payments:8080
     healthcheck:
       path: /health
-    depends_on: [db]
+    depends_on: [db, payments]
     memory: 192m
 
   worker:
@@ -55,6 +56,16 @@ mocks:
   mail:
     type: mailpit
     expose: true
+  # Fake payment provider answering from WireMock-format stubs (type: wiremock runs real WireMock on the same files).
+  # Card 4000000000000002 is declined, 4000000000009995 has insufficient funds,
+  # 4000000000000119 gets a slow "provider down" error, anything else succeeds.
+  payments:
+    type: http-mock
+    stubs: mocks/payments
+
+# Containers can't reach the internet; set internet: true only if the app really needs it.
+# network:
+#   internet: false
 
 data:
   database:

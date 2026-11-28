@@ -1,0 +1,13 @@
+{
+  "name": "card declined",
+  "priority": 1,
+  "request": {
+    "method": "POST",
+    "urlPath": "/charge",
+    "bodyPatterns": [{ "matchesJsonPath": { "expression": "$.card", "equalTo": "4000000000000002" } }]
+  },
+  "response": {
+    "status": 402,
+    "jsonBody": { "error": "card_declined" }
+  }
+}

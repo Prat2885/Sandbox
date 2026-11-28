@@ -1,5 +1,30 @@
 import { describe, expect, it } from 'vitest';
-import { eventLine, expiresIn, formatCount, formatDuration, formatElapsed, primaryUrl, sourceOf, stateHint, table } from '../src/format';
+import {
+  eventLine,
+  expiresIn,
+  formatBytes,
+  formatCount,
+  formatDuration,
+  formatElapsed,
+  primaryUrl,
+  sourceOf,
+  stateHint,
+  table,
+} from '../src/format';
+
+describe('formatBytes', () => {
+  it('uses KB below a megabyte and MB above', () => {
+    expect(formatBytes(500)).toBe('1 KB');
+    expect(formatBytes(8 * 1024 * 1024 + 300_000)).toBe('8.3 MB');
+  });
+});
+
+describe('stateHint for database operations', () => {
+  it('explains that the app is briefly stopped', () => {
+    expect(stateHint({ name: 'a', state: 'restoring' })).toContain('restored');
+    expect(stateHint({ name: 'a', state: 'snapshotting' })).toContain('saved');
+  });
+});
 
 describe('formatDuration', () => {
   it.each([

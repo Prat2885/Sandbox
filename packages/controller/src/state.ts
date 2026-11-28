@@ -3,7 +3,10 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 import type { SandboxUrl, SourceMount } from './render';
 
-export type SandboxStatus = 'creating' | 'running' | 'failed' | 'deleting' | 'redeploying';
+export type SandboxStatus = 'creating' | 'running' | 'failed' | 'deleting' | 'redeploying' | 'restoring' | 'snapshotting';
+
+/** Statuses of an operation in progress; a controller stop during one leaves the sandbox failed. */
+export const IN_PROGRESS: SandboxStatus[] = ['creating', 'deleting', 'redeploying', 'restoring', 'snapshotting'];
 export type BuildMode = 'image' | 'mount';
 
 export interface SandboxRecord {
@@ -115,6 +118,12 @@ export class StateStore {
         at      TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS events_sandbox_idx ON events (sandbox, id);
+      CREATE TABLE IF NOT EXISTS snapshots (
+        sandbox    TEXT NOT NULL,
+        label      TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (sandbox, label)
+      );
     `);
     const existing = new Set(
       (this.db.prepare(`PRAGMA table_info(sandboxes)`).all() as { name: string }[]).map((c) => c.name),
@@ -128,6 +137,7 @@ export class StateStore {
     const now = new Date().toISOString();
     // A reused name starts with a clean history; the previous sandbox's events stay until then.
     this.db.prepare(`DELETE FROM events WHERE sandbox = ?`).run(record.name);
+    this.db.prepare(`DELETE FROM snapshots WHERE sandbox = ?`).run(record.name);
     this.db
       .prepare(
         `INSERT INTO sandboxes (name, app, spec_file, compose_file, status, urls, error, created_at, updated_at,
@@ -171,6 +181,27 @@ export class StateStore {
 
   delete(name: string): void {
     this.db.prepare(`DELETE FROM sandboxes WHERE name = ?`).run(name);
+    this.db.prepare(`DELETE FROM snapshots WHERE sandbox = ?`).run(name);
+  }
+
+  /** `label` null is the seed reset point. */
+  saveSnapshot(sandbox: string, label: string | null): void {
+    this.db
+      .prepare(`INSERT OR REPLACE INTO snapshots (sandbox, label, created_at) VALUES (?, ?, ?)`)
+      .run(sandbox, label ?? '', new Date().toISOString());
+  }
+
+  deleteSnapshot(sandbox: string, label: string): void {
+    this.db.prepare(`DELETE FROM snapshots WHERE sandbox = ? AND label = ?`).run(sandbox, label);
+  }
+
+  /** When each snapshot was taken; the seed reset point is under ''. */
+  snapshotTimes(sandbox: string): Map<string, string> {
+    const rows = this.db.prepare(`SELECT label, created_at FROM snapshots WHERE sandbox = ?`).all(sandbox) as {
+      label: string;
+      created_at: string;
+    }[];
+    return new Map(rows.map((r) => [r.label, r.created_at]));
   }
 
   addEvent(sandbox: string, type: string, message: string): void {
@@ -197,8 +228,8 @@ export class StateStore {
   /** Marks operations that were in progress when the controller stopped as failed. */
   markInterrupted(): string[] {
     const rows = this.db
-      .prepare(`SELECT name, status FROM sandboxes WHERE status IN ('creating', 'deleting', 'redeploying')`)
-      .all() as { name: string; status: SandboxStatus }[];
+      .prepare(`SELECT name, status FROM sandboxes WHERE status IN (${IN_PROGRESS.map(() => '?').join(', ')})`)
+      .all(...IN_PROGRESS) as { name: string; status: SandboxStatus }[];
     for (const row of rows) {
       this.update(row.name, { status: 'failed', error: `controller stopped while ${row.status}` });
       this.addEvent(row.name, 'interrupted', `controller stopped while ${row.status}; delete and recreate the sandbox`);

@@ -1,0 +1,14 @@
+{
+  "name": "provider down",
+  "priority": 1,
+  "request": {
+    "method": "POST",
+    "urlPath": "/charge",
+    "bodyPatterns": [{ "matchesJsonPath": { "expression": "$.card", "equalTo": "4000000000000119" } }]
+  },
+  "response": {
+    "status": 503,
+    "fixedDelayMilliseconds": 1500,
+    "jsonBody": { "error": "provider_unavailable" }
+  }
+}

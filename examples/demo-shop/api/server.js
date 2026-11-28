@@ -17,7 +17,13 @@ app.get('/', (req, res) => {
       version: `${base}/version`,
       products: `${base}/products`,
       orders: `${base}/orders`,
-      place_order: `POST ${base}/orders {"product_id": 1, "quantity": 1, "email": "you@example.com"}`,
+      place_order: `POST ${base}/orders {"product_id": 1, "quantity": 1, "email": "you@example.com", "card": "4242424242424242"}`,
+    },
+    test_cards: {
+      '4242424242424242': 'payment succeeds',
+      '4000000000000002': 'card declined',
+      '4000000000009995': 'insufficient funds',
+      '4000000000000119': 'payment provider down (slow 503)',
     },
   });
 });

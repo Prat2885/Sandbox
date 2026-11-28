@@ -15,7 +15,15 @@ import { CommandError, compose, docker, dockerAvailable, imageExists, lines } fr
 import { addWorktree, checkoutWorktree, commitSubject, localBranches, removeWorktree, repoTop, resolveBranch } from './git';
 import { log } from './log';
 import { attachTraefik, detachTraefik, findTraefik, repairNetworks } from './networks';
-import { RenderError, renderSandbox, type ImageToBuild, type RenderedSandbox, type SourceMount } from './render';
+import {
+  MOCK_IMAGES,
+  RenderError,
+  renderSandbox,
+  type ImageToBuild,
+  type RenderedSandbox,
+  type SourceMount,
+} from './render';
+import { formatBytes, LABEL_RE, Postgres, psqlError, SEED_DB, snapshotDb } from './snapshots';
 import { depsHash, SourceWatchers } from './source';
 import type { SandboxRecord, SandboxStatus, StateStore } from './state';
 import { waitForHealthy, waitForUrls } from './wait';
@@ -228,6 +236,211 @@ export class SandboxManager {
     }
   }
 
+  // ---- database reset and snapshots ----
+
+  /** Puts the database back to how it was right after seeding. */
+  async reset(name: string): Promise<Operation> {
+    const ctx = await this.dataContext(name, ['running', 'failed']);
+    return this.dataOperation(ctx, 'restoring', async () => {
+      const { pg, database } = ctx;
+      if (await pg.exists(SEED_DB)) {
+        await this.withAppStopped(ctx, async () => {
+          this.event(name, 'restore', 'replacing the database with the seed snapshot');
+          await pg.restoreFrom(SEED_DB, database.name, database.user);
+          await this.runDataSteps(ctx.loaded, ctx.r, ctx.file, ['migrate']);
+        });
+        return 'database reset to its freshly seeded state';
+      }
+      await this.withAppStopped(ctx, async () => {
+        this.event(name, 'restore', 'no seed snapshot yet; recreating the database and running migrate and seed again');
+        await pg.recreateEmpty(database.name, database.user);
+        await this.runDataSteps(ctx.loaded, ctx.r, ctx.file, ['migrate', 'seed']);
+        if (ctx.loaded.spec.data!.snapshot_after_seed) await this.saveSeedSnapshot(name, pg, database.name);
+      });
+      return 'database reset to its freshly seeded state';
+    });
+  }
+
+  async snapshot(name: string, label: string): Promise<Operation> {
+    if (!LABEL_RE.test(label)) throw new ApiError(400, 'invalid_label', `snapshot label ${NAME_HINT}`);
+    const ctx = await this.dataContext(name, ['running']);
+    const named = (await ctx.pg.list()).filter((d) => d.label !== null);
+    if (named.some((d) => d.label === label)) {
+      throw new ApiError(
+        409,
+        'snapshot_exists',
+        `'${name}' already has a snapshot called '${label}'; delete it first: sbx snapshot ${name} ${label} --delete`,
+      );
+    }
+    if (named.length >= config.maxSnapshots) {
+      throw new ApiError(
+        409,
+        'snapshot_limit',
+        `'${name}' already has ${named.length} snapshots (${named.map((d) => d.label).join(', ')}), the most it keeps; delete one with: sbx snapshot ${name} <label> --delete`,
+      );
+    }
+    return this.dataOperation(ctx, 'snapshotting', async () => {
+      await this.withAppStopped(ctx, async () => {
+        this.event(name, 'snapshot', `copying the database into snapshot '${label}'`);
+        await ctx.pg.saveTemplate(ctx.database.name, snapshotDb(label));
+      });
+      this.store.saveSnapshot(name, label);
+      const size = (await ctx.pg.list()).find((d) => d.label === label)?.bytes ?? 0;
+      return `saved snapshot '${label}' (${formatBytes(size)})`;
+    });
+  }
+
+  async restore(name: string, label: string): Promise<Operation> {
+    if (!LABEL_RE.test(label)) throw new ApiError(400, 'invalid_label', `snapshot label ${NAME_HINT}`);
+    const ctx = await this.dataContext(name, ['running', 'failed']);
+    if (!(await ctx.pg.exists(snapshotDb(label)))) throw this.unknownSnapshot(name, label, await ctx.pg.list());
+    return this.dataOperation(ctx, 'restoring', async () => {
+      await this.withAppStopped(ctx, async () => {
+        this.event(name, 'restore', `replacing the database with snapshot '${label}'`);
+        await ctx.pg.restoreFrom(snapshotDb(label), ctx.database.name, ctx.database.user);
+        // The snapshot may predate a redeploy; bring its schema up to the running code.
+        await this.runDataSteps(ctx.loaded, ctx.r, ctx.file, ['migrate']);
+      });
+      return `database restored to snapshot '${label}'`;
+    });
+  }
+
+  async listSnapshots(name: string) {
+    const ctx = await this.dataContext(name, null);
+    const times = this.store.snapshotTimes(name);
+    const all = await ctx.pg.list();
+    const seed = all.find((d) => d.label === null);
+    return {
+      resetPoint: seed ? { bytes: seed.bytes, takenAt: times.get('') ?? null } : null,
+      snapshots: all
+        .filter((d) => d.label !== null)
+        .map((d) => ({ label: d.label!, bytes: d.bytes, takenAt: times.get(d.label!) ?? null }))
+        .sort((a, b) => (a.takenAt ?? '').localeCompare(b.takenAt ?? '')),
+      limit: config.maxSnapshots,
+    };
+  }
+
+  async deleteSnapshot(name: string, label: string) {
+    if (!LABEL_RE.test(label)) throw new ApiError(400, 'invalid_label', `snapshot label ${NAME_HINT}`);
+    const ctx = await this.dataContext(name, null);
+    if (this.busy.has(name)) throw new ApiError(409, 'busy', `sandbox '${name}' has an operation in progress`);
+    if (!(await ctx.pg.exists(snapshotDb(label)))) throw this.unknownSnapshot(name, label, await ctx.pg.list());
+    await ctx.pg.dropTemplate(snapshotDb(label));
+    this.store.deleteSnapshot(name, label);
+    this.event(name, 'snapshot', `deleted snapshot '${label}'`);
+    return { name, deleted: label };
+  }
+
+  private unknownSnapshot(name: string, label: string, all: { label: string | null }[]) {
+    const labels = all.map((d) => d.label).filter((l) => l !== null);
+    return new ApiError(
+      404,
+      'unknown_snapshot',
+      `'${name}' has no snapshot called '${label}'; its snapshots: ${labels.join(', ') || 'none'}`,
+    );
+  }
+
+  /** Everything a database operation needs; `statuses` null skips the busy and status checks (read-only use). */
+  private async dataContext(name: string, statuses: SandboxStatus[] | null) {
+    if (!NAME_RE.test(name)) throw new ApiError(400, 'invalid_name', `name ${NAME_HINT}`);
+    const record = this.store.get(name);
+    if (!record) throw new ApiError(404, 'not_found', `sandbox '${name}' does not exist`);
+    if (statuses) {
+      if (this.busy.has(name)) throw new ApiError(409, 'busy', `sandbox '${name}' has an operation in progress`);
+      if (!statuses.includes(record.status)) throw new ApiError(409, 'not_ready', `sandbox '${name}' is ${record.status}`);
+    }
+    if (!(await dockerAvailable())) {
+      throw new ApiError(503, 'docker_unavailable', 'Docker is not running; start Docker Desktop and retry');
+    }
+    let loaded: LoadedSpec;
+    try {
+      loaded = loadSpec(path.resolve(repoRoot, record.specFile));
+    } catch (err) {
+      if (err instanceof SpecError) throw new ApiError(400, 'invalid_spec', err.message, err.problems);
+      throw err;
+    }
+    const database = loaded.spec.data?.database;
+    if (!database) throw new ApiError(400, 'no_database', `'${name}' has no database in its spec (data.database)`);
+    const r = renderSandbox(loaded, {
+      name,
+      branch: record.branch ?? undefined,
+      sha: record.commit ?? undefined,
+      depsHashes: dependencyHashes(loaded),
+    });
+    const file = path.resolve(repoRoot, record.composeFile);
+    const [container] = lines(await compose(r.project, file, ['ps', '-q', database.service]));
+    if (!container) {
+      throw new ApiError(
+        409,
+        'database_down',
+        `the ${database.service} container of '${name}' isn't running; check with: sbx status ${name}`,
+      );
+    }
+    return { record, loaded, r, file, database, pg: new Postgres(container, database.user) };
+  }
+
+  /** Runs `work` in the background with the sandbox locked; its return value is the 'ready' message. */
+  private dataOperation(
+    ctx: Awaited<ReturnType<SandboxManager['dataContext']>>,
+    status: SandboxStatus,
+    work: () => Promise<string>,
+  ): Operation {
+    const { name } = ctx.record;
+    this.busy.add(name);
+    this.store.update(name, { status });
+    const done = (async () => {
+      try {
+        const message = await work();
+        this.store.update(name, { status: 'running', error: null });
+        this.event(name, 'ready', message);
+      } catch (err) {
+        const message = psqlError(err);
+        this.store.update(name, { status: 'failed', error: message });
+        this.event(name, 'failed', message);
+      }
+    })().finally(() => this.busy.delete(name));
+    return { record: { ...ctx.record, status }, done };
+  }
+
+  /** Stops everything that could hold database sessions, runs `fn`, and starts it all again even if `fn` failed. */
+  private async withAppStopped(ctx: Awaited<ReturnType<SandboxManager['dataContext']>>, fn: () => Promise<void>) {
+    const { record, r, file, database } = ctx;
+    const { name } = record;
+    const app = Object.keys(ctx.loaded.spec.services).filter((s) => s !== database.service);
+    if (app.length > 0) {
+      this.event(name, 'stop', `stopping ${app.join(', ')} so nothing is using the database`);
+      await compose(r.project, file, ['stop', '-t', '5', ...app]);
+    }
+
+    let failure: unknown;
+    try {
+      await fn();
+    } catch (err) {
+      failure = err;
+    }
+
+    const repair = async () => {
+      const repaired = await repairNetworks(r.project, r.expectedNetworks);
+      if (repaired.length > 0) this.event(name, 'repaired', `reconnected ${repaired.join(', ')}`);
+    };
+    for (const wave of r.startWaves.map((w) => w.filter((s) => app.includes(s))).filter((w) => w.length > 0)) {
+      this.event(name, 'start', `starting ${wave.join(', ')}`);
+      await compose(r.project, file, ['start', ...wave]);
+      await repair();
+      await waitForHealthy({ project: r.project, composeFile: file, services: wave, timeoutMs: config.timeouts.healthyMs, onStall: repair });
+    }
+    if (failure) throw failure;
+    await waitForUrls(r.urls, config.traefikPort, config.timeouts.urlsMs);
+  }
+
+  private async saveSeedSnapshot(name: string, pg: Postgres, database: string): Promise<void> {
+    if (await pg.exists(SEED_DB)) await pg.dropTemplate(SEED_DB);
+    await pg.saveTemplate(database, SEED_DB);
+    this.store.saveSnapshot(name, null);
+    const size = (await pg.list()).find((d) => d.label === null)?.bytes ?? 0;
+    this.event(name, 'snapshot', `saved the freshly seeded database as the reset point (${formatBytes(size)})`);
+  }
+
   /** Drops volumes a redeploy left behind, such as dependency volumes for an old lockfile. */
   private async removeUnusedVolumes(name: string, r: RenderedSandbox): Promise<void> {
     const wanted = new Set(Object.keys((r.compose.volumes as Record<string, unknown> | undefined) ?? {}).map((v) => `${r.project}_${v}`));
@@ -264,6 +477,77 @@ export class SandboxManager {
       }
     }
     return { project, file };
+  }
+
+  /** What each mock received: HTTP requests (http-mock, wiremock) or captured emails (mailpit). */
+  async mocks(name: string) {
+    if (!NAME_RE.test(name)) throw new ApiError(400, 'invalid_name', `name ${NAME_HINT}`);
+    const record = this.store.get(name);
+    if (!record) throw new ApiError(404, 'not_found', `sandbox '${name}' does not exist`);
+    if (!(await dockerAvailable())) {
+      throw new ApiError(503, 'docker_unavailable', 'Docker is not running; start Docker Desktop and retry');
+    }
+    let loaded: LoadedSpec;
+    try {
+      loaded = loadSpec(path.resolve(repoRoot, record.specFile));
+    } catch (err) {
+      if (err instanceof SpecError) throw new ApiError(400, 'invalid_spec', err.message, err.problems);
+      throw err;
+    }
+    const project = `sbx-${name}`;
+    const file = path.resolve(repoRoot, record.composeFile);
+    // Mocks sit on the sandbox's internal network, so they're read from inside their own container.
+    const fetchJson = async (container: string, port: number, urlPath: string) =>
+      JSON.parse(await docker(['exec', container, 'wget', '-qO-', `http://localhost:${port}${urlPath}`])) as Record<string, any>;
+
+    return Promise.all(
+      Object.entries(loaded.spec.mocks).map(async ([mockName, mock]) => {
+        const { port } = MOCK_IMAGES[mock.type];
+        const [container] = lines(await compose(project, file, ['ps', '-q', mockName]).catch(() => ''));
+        const entry = {
+          name: mockName,
+          type: mock.type,
+          stubs: mock.stubs ?? null,
+          url: record.urls.find((u) => u.service === mockName)?.url ?? null,
+          running: Boolean(container),
+          stubCount: null as number | null,
+          problems: [] as string[],
+          requests: [] as { at: string; method: string; url: string; status: number | null; stub: string | null }[],
+          emails: [] as { at: string; to: string[]; subject: string }[],
+          emailTotal: null as number | null,
+          error: null as string | null,
+        };
+        if (!container) return entry;
+        try {
+          if (mock.type === 'mailpit') {
+            const data = await fetchJson(container, port, '/api/v1/messages?limit=10');
+            entry.emailTotal = data.total ?? null;
+            entry.emails = (data.messages ?? []).map((m: any) => ({
+              at: m.Created,
+              to: (m.To ?? []).map((t: any) => t.Address),
+              subject: m.Subject ?? '',
+            }));
+          } else if (mock.type === 'http-mock' || mock.type === 'wiremock') {
+            const [journal, mappings] = await Promise.all([
+              fetchJson(container, port, '/__admin/requests'),
+              fetchJson(container, port, '/__admin/mappings'),
+            ]);
+            entry.stubCount = mappings.meta?.total ?? mappings.mappings?.length ?? null;
+            entry.problems = mappings.problems ?? [];
+            entry.requests = (journal.requests ?? []).slice(0, 15).map((r: any) => ({
+              at: new Date(r.request?.loggedDate ?? Date.now()).toISOString(),
+              method: r.request?.method ?? '?',
+              url: r.request?.url ?? '?',
+              status: r.responseDefinition?.status ?? null,
+              stub: r.wasMatched ? (r.stubMapping?.name ?? r.stubMapping?.id ?? 'matched') : null,
+            }));
+          }
+        } catch (err) {
+          entry.error = `couldn't read what ${mockName} received: ${(err as Error).message.split('\n')[0]}`;
+        }
+        return entry;
+      }),
+    );
   }
 
   async describe(name: string) {
@@ -449,6 +733,11 @@ export class SandboxManager {
 
         if (!dataLoaded && dataService && wave.includes(dataService)) {
           await this.runDataSteps(loaded, r, file, ['migrate', 'seed']);
+          // Taken before the app starts, so no sessions block the copy.
+          if (spec.data!.snapshot_after_seed) {
+            const [container] = lines(await compose(project, file, ['ps', '-q', dataService]));
+            await this.saveSeedSnapshot(name, new Postgres(container!, spec.data!.database.user), spec.data!.database.name);
+          }
           dataLoaded = true;
         }
       }

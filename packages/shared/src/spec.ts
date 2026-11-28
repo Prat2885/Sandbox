@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { findLiveSecret } from './secrets';
 import { isDuration, isMemory, parseMemoryMb } from './units';
 
 export const MOCK_TYPES = ['mailpit', 'http-mock', 'wiremock', 'localstack'] as const;
@@ -116,6 +117,8 @@ export const sandboxSpecSchema = z
       .record(name, service)
       .refine((s) => Object.keys(s).length > 0, 'at least one service is required'),
     mocks: z.record(name, mock).default({}),
+    /** Sandboxes can't reach the internet unless the spec opts in. */
+    network: z.object({ internet: z.boolean().default(false) }).strict().default({}),
     data: data.optional(),
     limits: z
       .object({ memory: memory.default('1g'), ttl: duration.default('4h') })
@@ -152,6 +155,15 @@ export const sandboxSpecSchema = z
         if (dep === svcName) issue([...at, 'depends_on', i], 'a service cannot depend on itself');
         else if (!allNames.has(dep)) issue([...at, 'depends_on', i], `'${dep}' is not a service or mock`);
       });
+      for (const [key, value] of Object.entries(svc.env)) {
+        const secret = findLiveSecret(value);
+        if (secret) {
+          issue(
+            [...at, 'env', key],
+            `looks like ${secret.kind} (${secret.masked}); sandboxes must never get live credentials, so use a test key or point the app at a mock`,
+          );
+        }
+      }
     }
 
     for (const [mockName, m] of Object.entries(spec.mocks)) {

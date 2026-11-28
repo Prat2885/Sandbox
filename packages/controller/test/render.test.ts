@@ -74,8 +74,27 @@ describe('rendering demo-shop as sandbox "alpha"', () => {
       api: ['sbx-alpha_default', 'sbx-alpha-edge'],
       worker: ['sbx-alpha_default'],
       mail: ['sbx-alpha_default', 'sbx-alpha-edge'],
+      payments: ['sbx-alpha_default'],
       'sbx-data-api': ['sbx-alpha_default'],
     });
+  });
+
+  it('cuts every sandbox network off from the internet', () => {
+    expect(r.compose.networks).toMatchObject({ default: { internal: true }, edge: { internal: true } });
+  });
+
+  it('runs the payments mock from the platform server with the spec stubs mounted read-only', () => {
+    const payments = s.payments as Service & { volumes: { source: string; target: string; read_only: boolean }[] };
+    expect(payments.image).toBe('node:20-alpine');
+    expect(payments.command).toEqual(['node', '/sbx-mock/server.mjs']);
+    expect(payments.volumes).toEqual([
+      { type: 'bind', source: path.join(repoRoot, 'platform/http-mock'), target: '/sbx-mock', read_only: true },
+      { type: 'bind', source: path.join(path.dirname(demo.file), 'mocks/payments'), target: '/stubs', read_only: true },
+    ]);
+    expect(payments.environment).toMatchObject({ STUBS_DIR: '/stubs', MOCK_NAME: 'payments' });
+    expect(payments.healthcheck?.test).toEqual(['CMD', 'wget', '-qO-', 'http://localhost:8080/__admin/health']);
+    expect(payments.labels['sbx.mock']).toBe('http-mock');
+    expect(s.api?.environment.PAYMENTS_BASE_URL).toBe('http://payments:8080');
   });
 
   it('runs data steps in a single-network copy of the service', () => {
@@ -109,7 +128,10 @@ describe('rendering demo-shop as sandbox "alpha"', () => {
   it('maps healthchecks and start-up order', () => {
     expect(s.api?.healthcheck?.test).toEqual(['CMD', 'wget', '-qO-', 'http://localhost:3000/health']);
     expect(s.db?.healthcheck?.test).toEqual(['CMD', 'pg_isready', '-U', 'app', '-d', 'app']);
-    expect(s.api?.depends_on).toEqual({ db: { condition: 'service_healthy' } });
+    expect(s.api?.depends_on).toEqual({
+      db: { condition: 'service_healthy' },
+      payments: { condition: 'service_healthy' },
+    });
     expect(s.worker?.depends_on).toEqual({
       api: { condition: 'service_healthy' },
       mail: { condition: 'service_started' },
@@ -129,7 +151,7 @@ describe('rendering demo-shop as sandbox "alpha"', () => {
   });
 
   it('starts services in dependency waves', () => {
-    expect(r.startWaves).toEqual([['db', 'mail'], ['api'], ['worker']]);
+    expect(r.startWaves).toEqual([['db', 'mail', 'payments'], ['api'], ['worker']]);
   });
 
   it('gives different sandboxes different names everywhere', () => {
@@ -174,20 +196,58 @@ services:
     expect(r.urls[0]?.host).toBe('web.x.localhost');
   });
 
-  it('rejects mock types that are not supported yet', () => {
-    const loaded = inline(`
+  it('switches the same stubs to real WireMock with one word', () => {
+    const r = renderSandbox(
+      inline(`
+version: 1
+name: app
+limits: { memory: 1g }
+services:
+  web:
+    image: nginx:alpine
+    depends_on: [payments]
+mocks:
+  payments:
+    type: wiremock
+    stubs: ./stubs
+    expose: true
+`),
+      { name: 'x' },
+    );
+    const wm = services(r).payments as Service & { volumes: { source: string; target: string }[] };
+    expect(wm.image).toMatch(/^wiremock\/wiremock:/);
+    expect(wm.volumes).toEqual([
+      { type: 'bind', source: path.resolve('/tmp', 'stubs'), target: '/home/wiremock/mappings', read_only: true },
+    ]);
+    expect(services(r).web?.depends_on).toEqual({ payments: { condition: 'service_started' } });
+    expect(r.urls[0]).toMatchObject({ host: 'payments.x.localhost', probePath: '/__admin/health' });
+  });
+
+  it('runs LocalStack with only the requested AWS services', () => {
+    const r = renderSandbox(
+      inline(`
 version: 1
 name: app
 services:
   web:
     image: nginx:alpine
 mocks:
-  payments:
-    type: http-mock
-    stubs: ./stubs
-`);
-    expect(() => renderSandbox(loaded, { name: 'x' })).toThrow(RenderError);
-    expect(() => renderSandbox(loaded, { name: 'x' })).toThrow(/type 'http-mock'.*Phase 9/);
+  aws:
+    type: localstack
+    services: [s3, sqs]
+`),
+      { name: 'x' },
+    );
+    expect(services(r).aws?.environment).toMatchObject({ SERVICES: 's3,sqs', SKIP_SSL_CERT_DOWNLOAD: '1' });
+    expect(services(r).aws?.mem_limit).toBe('512m');
+  });
+
+  it('leaves networks open when the spec allows internet access', () => {
+    const r = renderSandbox(
+      inline('version: 1\nname: app\nnetwork: { internet: true }\nservices:\n  job:\n    image: busybox\n'),
+      { name: 'x' },
+    );
+    expect((r.compose.networks as Record<string, object>).default).not.toHaveProperty('internal');
   });
 
   it('rejects services that depend on each other in a loop', () => {

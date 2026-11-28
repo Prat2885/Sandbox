@@ -28,6 +28,10 @@ export function formatCount(count: ContainerCount | null): string {
   return count ? `${count.running}/${count.total}` : '?';
 }
 
+export function formatBytes(bytes: number): string {
+  return bytes >= 1024 * 1024 ? `${(bytes / (1024 * 1024)).toFixed(1)} MB` : `${Math.ceil(bytes / 1024)} KB`;
+}
+
 /** Left-aligned columns separated by two spaces. */
 export function table(header: string[], rows: string[][]): string {
   const widths = header.map((h, i) => Math.max(h.length, ...rows.map((r) => (r[i] ?? '').length)));
@@ -73,6 +77,9 @@ export function stateHint(s: Pick<Sandbox, 'name' | 'state'>): string | null {
       return `it's being deleted`;
     case 'redeploying':
       return `it's moving to a new commit; follow along with: sbx status ${s.name}`;
+    case 'restoring':
+    case 'snapshotting':
+      return `its database is being ${s.state === 'restoring' ? 'restored' : 'saved'}; the app is briefly stopped`;
     default:
       return null;
   }

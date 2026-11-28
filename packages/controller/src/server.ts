@@ -56,6 +56,10 @@ app.get('/sandboxes/:name/events', (req, res) => {
   res.json(manager.events(req.params.name, after));
 });
 
+app.get('/sandboxes/:name/mocks', async (req, res) => {
+  res.json(await manager.mocks(req.params.name));
+});
+
 const logsQuery = z
   .object({
     service: z.string().min(1).optional(),
@@ -88,6 +92,32 @@ app.post('/sandboxes', async (req, res) => {
   const body = createBody.parse(req.body ?? {});
   const op = await manager.create(body);
   await respond(req, res, op, () => manager.describe(op.record.name), 201);
+});
+
+app.post('/sandboxes/:name/reset', async (req, res) => {
+  const op = await manager.reset(req.params.name);
+  await respond(req, res, op, () => manager.describe(op.record.name), 200);
+});
+
+app.get('/sandboxes/:name/snapshots', async (req, res) => {
+  res.json(await manager.listSnapshots(req.params.name));
+});
+
+const snapshotBody = z.object({ label: z.string() }).strict();
+
+app.post('/sandboxes/:name/snapshots', async (req, res) => {
+  const { label } = snapshotBody.parse(req.body ?? {});
+  const op = await manager.snapshot(req.params.name, label);
+  await respond(req, res, op, () => manager.describe(op.record.name), 201);
+});
+
+app.post('/sandboxes/:name/snapshots/:label/restore', async (req, res) => {
+  const op = await manager.restore(req.params.name, req.params.label);
+  await respond(req, res, op, () => manager.describe(op.record.name), 200);
+});
+
+app.delete('/sandboxes/:name/snapshots/:label', async (req, res) => {
+  res.json(await manager.deleteSnapshot(req.params.name, req.params.label));
 });
 
 app.post('/sandboxes/:name/redeploy', async (req, res) => {

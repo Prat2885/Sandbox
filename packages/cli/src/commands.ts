@@ -8,6 +8,7 @@ import {
   expiresIn,
   formatCount,
   formatDuration,
+  formatBytes,
   formatElapsed,
   primaryUrl,
   sourceOf,
@@ -160,6 +161,71 @@ export async function redeploy(name: string): Promise<number> {
   return 1;
 }
 
+/** Starts a background database operation and prints its progress until it finishes. */
+async function runDataOperation(name: string, start: () => Promise<unknown>, intro: string, verb: string) {
+  const after = await lastEventId(name);
+  const started = Date.now();
+  await start();
+  out(intro);
+  onInterrupt(`stopped watching; '${name}' is still ${verb} in the background. Check on it with: sbx status ${name}`);
+  const end = await watch(name, after, CREATE_END, started);
+  out();
+  if (end.type === 'ready') {
+    out(`done in ${formatElapsed(Date.now() - started)}: ${end.message}`);
+    return 0;
+  }
+  out(`${verb} ${name} failed`);
+  out(`  ${stateHint({ name, state: 'failed' })}`);
+  return 1;
+}
+
+export function reset(name: string): Promise<number> {
+  return runDataOperation(name, () => api.reset(name), `resetting the database of ${name}`, 'resetting');
+}
+
+export function snapshot(name: string, label: string): Promise<number> {
+  return runDataOperation(name, () => api.snapshot(name, label), `saving the database of ${name} as '${label}'`, 'snapshotting');
+}
+
+export async function deleteSnapshot(name: string, label: string): Promise<number> {
+  await api.deleteSnapshot(name, label);
+  out(`deleted snapshot '${label}' of ${name}`);
+  return 0;
+}
+
+export function restore(name: string, label: string): Promise<number> {
+  return runDataOperation(
+    name,
+    () => api.restore(name, label),
+    `restoring the database of ${name} to '${label}'`,
+    'restoring',
+  );
+}
+
+export async function snapshots(name: string): Promise<number> {
+  const list = await api.snapshots(name);
+  const age = (at: string | null) => (at ? `${formatDuration(Date.now() - Date.parse(at))} ago` : '-');
+  out(
+    list.resetPoint
+      ? `reset point: freshly seeded data, ${formatBytes(list.resetPoint.bytes)}, taken ${age(list.resetPoint.takenAt)} (sbx reset ${name})`
+      : `reset point: none yet; sbx reset ${name} re-runs migrate and seed, then saves one`,
+  );
+  out();
+  if (list.snapshots.length === 0) {
+    out(`no snapshots yet (up to ${list.limit}); save one with: sbx snapshot ${name} <label>`);
+    return 0;
+  }
+  out(
+    table(
+      ['LABEL', 'SIZE', 'TAKEN'],
+      list.snapshots.map((s) => [s.label, formatBytes(s.bytes), age(s.takenAt)]),
+    ),
+  );
+  out();
+  out(`${list.snapshots.length} of ${list.limit} snapshots; restore one with: sbx restore ${name} <label>`);
+  return 0;
+}
+
 export async function down(name: string): Promise<number> {
   const after = await lastEventId(name);
   const started = Date.now();
@@ -250,6 +316,82 @@ export async function logs(name: string, service: string | undefined, opts: Logs
     for await (const chunk of res.body) process.stdout.write(chunk);
   }
   return 0;
+}
+
+export async function mocks(name: string): Promise<number> {
+  const list = await api.mocks(name);
+  if (list.length === 0) {
+    out(`${name} has no mocks; add them under mocks: in its sandbox.yaml`);
+    return 0;
+  }
+  const time = (iso: string) => new Date(iso).toLocaleTimeString('en-GB');
+  list.forEach((m, i) => {
+    if (i > 0) out();
+    const details = [
+      m.type,
+      m.stubs ? `stubs: ${m.stubs}${m.stubCount === null ? '' : ` (${m.stubCount})`}` : null,
+      m.url,
+    ].filter(Boolean);
+    out(`${m.name}  ${details.join(', ')}`);
+    if (!m.running) return out(`  not running; check with: sbx status ${name}`);
+    if (m.error) return out(`  ${m.error}`);
+    for (const p of m.problems) out(`  stub problem: ${p}`);
+
+    if (m.type === 'mailpit') {
+      if (m.emails.length === 0) return out('  no emails captured yet');
+      for (const e of m.emails) out(`  ${time(e.at)}  to ${e.to.join(', ')}  "${e.subject}"`);
+      if (m.emailTotal !== null && m.emailTotal > m.emails.length) out(`  … ${m.emailTotal - m.emails.length} older`);
+    } else if (m.type === 'http-mock' || m.type === 'wiremock') {
+      if (m.requests.length === 0) return out('  no requests yet');
+      out(
+        table(
+          ['  TIME', 'REQUEST', 'STATUS', 'ANSWERED BY'],
+          m.requests.map((r) => [
+            `  ${time(r.at)}`,
+            `${r.method} ${r.url}`,
+            String(r.status ?? '-'),
+            r.stub ?? 'no stub matched',
+          ]),
+        ),
+      );
+    } else {
+      out('  (activity view not available for this type)');
+    }
+  });
+  return 0;
+}
+
+/** Runs a command inside one of a sandbox's containers, attached to this terminal. */
+export async function exec(name: string, service: string, command: string[]): Promise<number> {
+  const s = await api.get(name);
+  const found = await run('docker', [
+    'ps',
+    '-q',
+    '--filter',
+    `label=com.docker.compose.project=sbx-${name}`,
+    '--filter',
+    `label=com.docker.compose.service=${service}`,
+    '--filter',
+    'label=com.docker.compose.oneoff=False',
+  ]);
+  const container = found?.trim().split(/\s+/)[0];
+  if (!container) {
+    const services = s.containers
+      .filter((c) => c.state === 'running')
+      .map((c) => c.name.replace(`sbx-${name}-`, '').replace(/-\d+$/, ''));
+    out(`no running '${service}' container in ${name}; running services: ${services.join(', ') || 'none'}`);
+    return 1;
+  }
+  const tty = process.stdin.isTTY && process.stdout.isTTY;
+  const args = ['exec', ...(tty ? ['-it'] : ['-i']), container, ...(command.length > 0 ? command : ['sh'])];
+  return new Promise((resolve) => {
+    const child = spawn('docker', args, { stdio: 'inherit' });
+    child.on('error', (err) => {
+      out(`couldn't run docker: ${err.message}`);
+      resolve(1);
+    });
+    child.on('exit', (code) => resolve(code ?? 1));
+  });
 }
 
 function openInBrowser(url: string) {

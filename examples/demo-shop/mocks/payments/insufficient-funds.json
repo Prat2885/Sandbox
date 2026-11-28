@@ -1,0 +1,13 @@
+{
+  "name": "insufficient funds",
+  "priority": 1,
+  "request": {
+    "method": "POST",
+    "urlPath": "/charge",
+    "bodyPatterns": [{ "matchesJsonPath": { "expression": "$.card", "equalTo": "4000000000009995" } }]
+  },
+  "response": {
+    "status": 402,
+    "jsonBody": { "error": "insufficient_funds" }
+  }
+}

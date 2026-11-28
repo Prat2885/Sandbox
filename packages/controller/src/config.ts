@@ -15,6 +15,8 @@ export const config = {
   worktreesDir: path.join(stateDir, 'worktrees'),
   /** Spec used when a create request doesn't name one; relative to the repo root. */
   defaultSpec: process.env.SBX_SPEC ?? 'examples/demo-shop/sandbox.yaml',
+  /** Named database snapshots kept per sandbox (the seed reset point doesn't count). */
+  maxSnapshots: 3,
   /** Port Traefik listens on (platform/docker-compose.yml). */
   traefikPort: 80,
   timeouts: {

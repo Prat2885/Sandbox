@@ -203,3 +203,33 @@ describe('units', () => {
     expect(parseDurationMs('2d')).toBe(2 * 86_400_000);
   });
 });
+
+describe('live-secrets guard', () => {
+  const withEnv = (key: string, value: string) => `${minimal}    env:\n      ${key}: "${value}"\n`;
+
+  it('rejects live keys and masks the value in the message', () => {
+    const problems = problemsOf(withEnv('STRIPE_KEY', 'sk_live_51HxyzABCDEF1234567890wxyz'));
+    expect(problems).toHaveLength(1);
+    expect(problems[0]).toMatch(/^services\.web\.env\.STRIPE_KEY: looks like a live Stripe key \(sk_live_\u2026wxyz\)/);
+    expect(problems[0]).not.toContain('51HxyzABCDEF');
+  });
+
+  it('recognises other providers', () => {
+    expect(problemsOf(withEnv('AWS_ACCESS_KEY_ID', 'AKIAIOSFODNN7EXAMPLE'))[0]).toMatch(/an AWS access key/);
+    expect(problemsOf(withEnv('RAZORPAY_KEY', 'rzp_live_ABCDEFGHIJKLMN'))[0]).toMatch(/Razorpay/);
+    expect(problemsOf(withEnv('GH', `ghp_${'a'.repeat(36)}`))[0]).toMatch(/GitHub/);
+  });
+
+  it('allows test-mode keys and ordinary values', () => {
+    for (const value of ['sk_test_51HxyzABCDEF1234567890', 'rzp_test_ABCDEFGHIJKLMN', 'postgres://app:app@db/app']) {
+      expect(() => parseSpec(withEnv('KEY', value))).not.toThrow();
+    }
+  });
+});
+
+describe('network', () => {
+  it('blocks the internet unless the spec opts in', () => {
+    expect(parseSpec(minimal).network.internet).toBe(false);
+    expect(parseSpec(`${minimal}network:\n  internet: true\n`).network.internet).toBe(true);
+  });
+});
