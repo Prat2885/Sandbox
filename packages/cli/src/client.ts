@@ -137,6 +137,18 @@ export const api = {
   deleteSnapshot: (name: string, label: string) =>
     request<{ deleted: string }>('DELETE', `/sandboxes/${enc(name)}/snapshots/${enc(label)}`),
   remove: (name: string) => request<Sandbox>('DELETE', `/sandboxes/${enc(name)}`),
+  extend: (name: string, ttl: string) => request<Sandbox>('POST', `/sandboxes/${enc(name)}/extend`, { ttl }),
+  stop: (name: string) => request<Sandbox>('POST', `/sandboxes/${enc(name)}/stop`),
+  start: (name: string) => request<Sandbox>('POST', `/sandboxes/${enc(name)}/start`),
+  prune: (opts: { images?: boolean } = {}) =>
+    request<{
+      containers: string[];
+      networks: string[];
+      volumes: string[];
+      worktrees: string[];
+      composeDirs: string[];
+      images: string[];
+    }>('POST', '/prune', opts),
   events: (name: string, after: number) => request<SandboxEvent[]>('GET', `/sandboxes/${enc(name)}/events?after=${after}`),
 
   /** Opens the logs stream; the caller reads the body. */

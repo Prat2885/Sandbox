@@ -8,6 +8,8 @@
   },
   "scripts": {
     "test": "vitest run",
+    "test:integration": "vitest run --config vitest.integration.config.ts",
+    "test:all": "pnpm test && pnpm test:integration",
     "typecheck": "tsc --noEmit",
     "spec:check": "tsx packages/shared/src/bin/check-spec.ts",
     "controller": "tsx packages/controller/src/server.ts",

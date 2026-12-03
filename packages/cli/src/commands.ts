@@ -226,6 +226,55 @@ export async function snapshots(name: string): Promise<number> {
   return 0;
 }
 
+export async function extend(name: string, ttl: string): Promise<number> {
+  const record = await api.extend(name, ttl);
+  out(`extended ${name} by ${ttl}; now expires ${expiresIn(record.expiresAt)}`);
+  return 0;
+}
+
+export async function stop(name: string): Promise<number> {
+  await api.stop(name);
+  out(`stopped ${name}; data is kept. Bring it back with: sbx start ${name}`);
+  return 0;
+}
+
+export async function start(name: string): Promise<number> {
+  const after = await lastEventId(name);
+  const started = Date.now();
+  const record = await api.start(name);
+  out(`starting ${name}`);
+  onInterrupt(`stopped watching; '${name}' is still starting in the background. Check on it with: sbx status ${name}`);
+  const end = await watch(name, after, CREATE_END, started);
+  out();
+  if (end.type === 'ready') {
+    out(`${name} is ready (took ${formatElapsed(Date.now() - started)})`);
+    printUrls(record.urls);
+    return 0;
+  }
+  out(`starting ${name} failed`);
+  out(`  ${stateHint({ name, state: 'failed' })}`);
+  return 1;
+}
+
+export async function prune(opts: { images: boolean }): Promise<number> {
+  const result = await api.prune({ images: opts.images || undefined });
+  const counts = [
+    ['containers', result.containers.length],
+    ['networks', result.networks.length],
+    ['volumes', result.volumes.length],
+    ['worktrees', result.worktrees.length],
+    ['compose folders', result.composeDirs.length],
+    ...(opts.images ? [['unused images', result.images.length] as const] : []),
+  ] as [string, number][];
+  const removed = counts.filter(([, n]) => n > 0);
+  if (removed.length === 0) {
+    out(opts.images ? 'nothing to prune (also cleared build cache if any)' : 'nothing to prune');
+    return 0;
+  }
+  out(`pruned ${removed.map(([label, n]) => `${n} ${label}`).join(', ')}`);
+  return 0;
+}
+
 export async function down(name: string): Promise<number> {
   const after = await lastEventId(name);
   const started = Date.now();

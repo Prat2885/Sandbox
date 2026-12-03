@@ -26,6 +26,12 @@ describe('stateHint for database operations', () => {
   });
 });
 
+describe('stateHint for stopped sandboxes', () => {
+  it('points at sbx start instead of recreate', () => {
+    expect(stateHint({ name: 'alpha', state: 'stopped' })).toContain('sbx start alpha');
+  });
+});
+
 describe('formatDuration', () => {
   it.each([
     [0, '0s'],
@@ -107,7 +113,7 @@ describe('formatCount and stateHint', () => {
   });
   it('only nags about sandboxes that need attention', () => {
     expect(stateHint({ name: 'alpha', state: 'running' })).toBeNull();
-    expect(stateHint({ name: 'alpha', state: 'stopped' })).toContain('sbx down alpha, then sbx up alpha');
+    expect(stateHint({ name: 'alpha', state: 'stopped' })).toContain('sbx start alpha');
     expect(stateHint({ name: 'alpha', state: 'failed' })).toContain('sbx logs alpha');
   });
 });

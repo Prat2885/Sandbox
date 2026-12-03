@@ -3,10 +3,22 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 import type { SandboxUrl, SourceMount } from './render';
 
-export type SandboxStatus = 'creating' | 'running' | 'failed' | 'deleting' | 'redeploying' | 'restoring' | 'snapshotting';
+export type SandboxStatus =
+  | 'creating'
+  | 'running'
+  | 'stopped'
+  | 'failed'
+  | 'deleting'
+  | 'redeploying'
+  | 'restoring'
+  | 'snapshotting';
 
 /** Statuses of an operation in progress; a controller stop during one leaves the sandbox failed. */
 export const IN_PROGRESS: SandboxStatus[] = ['creating', 'deleting', 'redeploying', 'restoring', 'snapshotting'];
+
+/** Statuses that hold a running-slot (count toward maxRunning). */
+export const SLOT_STATUSES: SandboxStatus[] = ['creating', 'running', 'redeploying', 'restoring', 'snapshotting'];
+
 export type BuildMode = 'image' | 'mount';
 
 export interface SandboxRecord {
@@ -20,6 +32,8 @@ export interface SandboxRecord {
   createdAt: string;
   updatedAt: string;
   expiresAt: string;
+  /** Last Traefik request or controller action that counted as use. */
+  lastActivityAt: string;
   /** Null when the sandbox runs the working folder instead of a branch. */
   branch: string | null;
   commit: string | null;
@@ -32,7 +46,10 @@ export interface SandboxRecord {
   mounts: SourceMount[];
 }
 
-type Updatable = Pick<SandboxRecord, 'status' | 'urls' | 'error' | 'commit' | 'specFile' | 'mounts'>;
+type Updatable = Pick<
+  SandboxRecord,
+  'status' | 'urls' | 'error' | 'commit' | 'specFile' | 'mounts' | 'expiresAt' | 'lastActivityAt'
+>;
 
 export interface SandboxEvent {
   id: number;
@@ -53,6 +70,7 @@ interface SandboxRow {
   created_at: string;
   updated_at: string;
   expires_at: string;
+  last_activity_at: string | null;
   branch: string | null;
   commit_sha: string | null;
   mode: BuildMode;
@@ -69,6 +87,7 @@ const ADDED_COLUMNS: Record<string, string> = {
   repo: 'TEXT',
   worktree: 'TEXT',
   mounts: "TEXT NOT NULL DEFAULT '[]'",
+  last_activity_at: 'TEXT',
 };
 
 const toRecord = (row: SandboxRow): SandboxRecord => ({
@@ -88,6 +107,7 @@ const toRecord = (row: SandboxRow): SandboxRecord => ({
   createdAt: row.created_at,
   updatedAt: row.updated_at,
   expiresAt: row.expires_at,
+  lastActivityAt: row.last_activity_at ?? row.created_at,
 });
 
 export class StateStore {
@@ -141,11 +161,17 @@ export class StateStore {
     this.db
       .prepare(
         `INSERT INTO sandboxes (name, app, spec_file, compose_file, status, urls, error, created_at, updated_at,
-                                expires_at, branch, commit_sha, mode, repo, worktree, mounts)
+                                expires_at, last_activity_at, branch, commit_sha, mode, repo, worktree, mounts)
          VALUES (@name, @app, @specFile, @composeFile, @status, @urls, @error, @now, @now,
-                 @expiresAt, @branch, @commit, @mode, @repo, @worktree, @mounts)`,
+                 @expiresAt, @lastActivityAt, @branch, @commit, @mode, @repo, @worktree, @mounts)`,
       )
-      .run({ ...record, urls: JSON.stringify(record.urls), mounts: JSON.stringify(record.mounts), now });
+      .run({
+        ...record,
+        urls: JSON.stringify(record.urls),
+        mounts: JSON.stringify(record.mounts),
+        lastActivityAt: record.lastActivityAt ?? now,
+        now,
+      });
     return this.get(record.name)!;
   }
 
@@ -155,7 +181,8 @@ export class StateStore {
     const next = { ...current, ...patch };
     this.db
       .prepare(
-        `UPDATE sandboxes SET status = ?, urls = ?, error = ?, commit_sha = ?, spec_file = ?, mounts = ?, updated_at = ?
+        `UPDATE sandboxes SET status = ?, urls = ?, error = ?, commit_sha = ?, spec_file = ?, mounts = ?,
+                              expires_at = ?, last_activity_at = ?, updated_at = ?
          WHERE name = ?`,
       )
       .run(
@@ -165,9 +192,49 @@ export class StateStore {
         next.commit,
         next.specFile,
         JSON.stringify(next.mounts),
+        next.expiresAt,
+        next.lastActivityAt,
         new Date().toISOString(),
         name,
       );
+  }
+
+  /** Marks the sandbox as recently used so the idle reaper leaves it alone. */
+  touch(name: string, at = new Date().toISOString()): void {
+    this.db.prepare(`UPDATE sandboxes SET last_activity_at = ? WHERE name = ?`).run(at, name);
+  }
+
+  /** Sandboxes whose TTL has passed. Skips in-progress work so a short TTL can't kill a create mid-flight. */
+  expired(now = new Date().toISOString()): SandboxRecord[] {
+    return (
+      this.db
+        .prepare(
+          `SELECT * FROM sandboxes WHERE expires_at <= ? AND status IN ('running', 'stopped', 'failed')`,
+        )
+        .all(now) as SandboxRow[]
+    ).map(toRecord);
+  }
+
+  /** Running sandboxes that have been idle longer than `idleAfterMs`. */
+  idle(idleAfterMs: number, now = Date.now()): SandboxRecord[] {
+    if (idleAfterMs <= 0) return [];
+    const cutoff = new Date(now - idleAfterMs).toISOString();
+    return (
+      this.db
+        .prepare(
+          `SELECT * FROM sandboxes WHERE status = 'running'
+             AND COALESCE(last_activity_at, created_at) <= ?`,
+        )
+        .all(cutoff) as SandboxRow[]
+    ).map(toRecord);
+  }
+
+  slotsInUse(): number {
+    return (
+      this.db
+        .prepare(`SELECT COUNT(*) AS n FROM sandboxes WHERE status IN (${SLOT_STATUSES.map(() => '?').join(', ')})`)
+        .get(...SLOT_STATUSES) as { n: number }
+    ).n;
   }
 
   get(name: string): SandboxRecord | null {

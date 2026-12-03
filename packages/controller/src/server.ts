@@ -4,6 +4,7 @@ import { config } from './config';
 import { dockerAvailable, spawnCompose } from './docker';
 import { log } from './log';
 import { findTraefik } from './networks';
+import { startReaper } from './reaper';
 import { ApiError, SandboxManager, type Operation } from './sandboxes';
 import { StateStore } from './state';
 
@@ -125,6 +126,27 @@ app.post('/sandboxes/:name/redeploy', async (req, res) => {
   await respond(req, res, op, () => manager.describe(op.record.name), 200);
 });
 
+const extendBody = z.object({ ttl: z.string() }).strict();
+
+app.post('/sandboxes/:name/extend', async (req, res) => {
+  const { ttl } = extendBody.parse(req.body ?? {});
+  res.json(await manager.extend(req.params.name, ttl));
+});
+
+app.post('/sandboxes/:name/stop', async (req, res) => {
+  res.json(await manager.stop(req.params.name));
+});
+
+app.post('/sandboxes/:name/start', async (req, res) => {
+  const op = await manager.start(req.params.name);
+  await respond(req, res, op, () => manager.describe(op.record.name), 200);
+});
+
+app.post('/prune', async (req, res) => {
+  const body = z.object({ images: z.boolean().optional() }).strict().parse(req.body ?? {});
+  res.json(await manager.prune(body));
+});
+
 app.delete('/sandboxes/:name', async (req, res) => {
   const { name } = req.params;
   const op = await manager.remove(name);
@@ -158,14 +180,28 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
   res.status(500).json({ error: 'internal_error', message: err instanceof Error ? err.message : String(err) });
 });
 
-const interrupted = store.markInterrupted();
-if (interrupted.length > 0) {
-  log.warn('marked sandboxes interrupted by a previous controller stop as failed', { sandboxes: interrupted });
+async function boot() {
+  const interrupted = store.markInterrupted();
+  if (interrupted.length > 0) {
+    log.warn('marked sandboxes interrupted by a previous controller stop as failed', { sandboxes: interrupted });
+  }
+
+  const reconciled = await manager.reconcile();
+  if (reconciled.stopped.length > 0) {
+    log.warn('marked sandboxes whose containers were down as stopped', { sandboxes: reconciled.stopped });
+  }
+
+  const watching = manager.resumeWatching();
+  if (watching.length > 0) log.info('watching live-code sandboxes for changes', { sandboxes: watching });
+
+  startReaper(manager);
+
+  app.listen(config.port, config.host, () => {
+    log.info('sbx controller listening', { url: `http://${config.host}:${config.port}`, state: config.stateDb });
+  });
 }
 
-const watching = manager.resumeWatching();
-if (watching.length > 0) log.info('watching live-code sandboxes for changes', { sandboxes: watching });
-
-app.listen(config.port, config.host, () => {
-  log.info('sbx controller listening', { url: `http://${config.host}:${config.port}`, state: config.stateDb });
+boot().catch((err) => {
+  log.error('controller failed to start', { error: err instanceof Error ? err.stack : String(err) });
+  process.exit(1);
 });

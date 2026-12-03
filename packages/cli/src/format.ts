@@ -66,7 +66,7 @@ export function eventLine(prefix: string, type: string, message: string): string
 export function stateHint(s: Pick<Sandbox, 'name' | 'state'>): string | null {
   switch (s.state) {
     case 'stopped':
-      return `its containers are stopped (usually because Docker restarted). Recreate it: sbx down ${s.name}, then sbx up ${s.name}`;
+      return `its containers are stopped (idle stop, or Docker was restarted). Bring them back with: sbx start ${s.name}`;
     case 'degraded':
       return `some containers aren't running; see which with: sbx status ${s.name}, and why with: sbx logs ${s.name}`;
     case 'failed':

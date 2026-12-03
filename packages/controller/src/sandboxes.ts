@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import {
   isDuration,
@@ -10,11 +10,13 @@ import {
   SpecError,
   type LoadedSpec,
 } from '@sbx/shared';
+import { assertCanCreate } from './capacity';
 import { config, repoRoot, RESERVED_NAMES } from './config';
 import { CommandError, compose, docker, dockerAvailable, imageExists, lines } from './docker';
 import { addWorktree, checkoutWorktree, commitSubject, localBranches, removeWorktree, repoTop, resolveBranch } from './git';
 import { log } from './log';
 import { attachTraefik, detachTraefik, findTraefik, repairNetworks } from './networks';
+import { scanTraefikActivity } from './reaper';
 import {
   MOCK_IMAGES,
   RenderError,
@@ -110,6 +112,7 @@ async function containerCounts(): Promise<Map<string, ContainerCount> | null> {
 }
 
 function liveState(record: SandboxRecord, count: ContainerCount | undefined | null): LiveState {
+  if (record.status === 'stopped') return 'stopped';
   if (record.status !== 'running' || count === null) return record.status;
   if (!count || count.running === 0) return 'stopped';
   return count.running === count.total ? 'running' : 'degraded';
@@ -121,11 +124,43 @@ export class SandboxManager {
 
   constructor(private readonly store: StateStore) {}
 
+  isBusy(name: string): boolean {
+    return this.busy.has(name);
+  }
+
+  touch(name: string, at?: string): void {
+    if (this.store.get(name)) this.store.touch(name, at);
+  }
+
   /** Re-attaches file watchers to live-code sandboxes after a controller restart. */
   resumeWatching(): string[] {
     const resumed = this.store.list().filter((r) => r.status === 'running' && r.mounts.length > 0);
     for (const record of resumed) this.watchers.start(record.name, record.mounts);
     return resumed.map((r) => r.name);
+  }
+
+  /**
+   * Aligns stored status with Docker after a controller restart.
+   * Running records with no containers become stopped (bring back with sbx start).
+   */
+  async reconcile(): Promise<{ stopped: string[] }> {
+    const counts = await containerCounts();
+    const stopped: string[] = [];
+    if (!counts) return { stopped };
+    for (const record of this.store.list()) {
+      if (record.status !== 'running') continue;
+      const count = counts.get(record.name);
+      if (count && count.running > 0) continue;
+      this.watchers.stop(record.name);
+      this.store.update(record.name, { status: 'stopped' });
+      this.event(
+        record.name,
+        'stopped',
+        'containers were not running when the controller started; bring them back with: sbx start ' + record.name,
+      );
+      stopped.push(record.name);
+    }
+    return { stopped };
   }
 
   private startWatching(name: string, mounts: SourceMount[]) {
@@ -450,6 +485,258 @@ export class SandboxManager {
     if (unused.length > 0) this.event(name, 'cleanup', `removed unused volume(s) ${unused.join(', ')}`);
   }
 
+  /** Pushes the expiry forward by `ttl` from now or from the current expiry, whichever is later. */
+  async extend(name: string, ttl: string): Promise<SandboxRecord> {
+    if (!NAME_RE.test(name)) throw new ApiError(400, 'invalid_name', `name ${NAME_HINT}`);
+    if (!isDuration(ttl)) throw new ApiError(400, 'invalid_ttl', 'ttl must look like 30m, 4h or 2d');
+    const record = this.store.get(name);
+    if (!record) throw new ApiError(404, 'not_found', `sandbox '${name}' does not exist`);
+    if (record.status === 'deleting') throw new ApiError(409, 'busy', `sandbox '${name}' is being deleted`);
+    const base = Math.max(Date.parse(record.expiresAt), Date.now());
+    const expiresAt = new Date(base + parseDurationMs(ttl)).toISOString();
+    this.store.update(name, { expiresAt });
+    this.touch(name);
+    this.event(name, 'extend', `expiry extended by ${ttl} to ${expiresAt}`);
+    return this.store.get(name)!;
+  }
+
+  /** Stops containers but keeps volumes and the database; sbx start brings them back. */
+  async stop(name: string, reason = 'stopped by request'): Promise<SandboxRecord> {
+    if (!NAME_RE.test(name)) throw new ApiError(400, 'invalid_name', `name ${NAME_HINT}`);
+    if (this.busy.has(name)) throw new ApiError(409, 'busy', `sandbox '${name}' has an operation in progress`);
+    const record = this.store.get(name);
+    if (!record) throw new ApiError(404, 'not_found', `sandbox '${name}' does not exist`);
+    if (record.status === 'stopped') return record;
+    if (record.status !== 'running' && record.status !== 'failed') {
+      throw new ApiError(409, 'not_ready', `sandbox '${name}' is ${record.status}`);
+    }
+    if (!(await dockerAvailable())) {
+      throw new ApiError(503, 'docker_unavailable', 'Docker is not running; start Docker Desktop and retry');
+    }
+
+    this.busy.add(name);
+    try {
+      this.watchers.stop(name);
+      const file = path.resolve(repoRoot, record.composeFile);
+      this.event(name, 'stop', reason);
+      await compose(`sbx-${name}`, file, ['stop', '-t', '10'], { timeoutMs: 60_000 }).catch(async () => {
+        const ids = lines(await docker(['ps', '-q', '--filter', `label=sbx.name=${name}`]));
+        if (ids.length > 0) await docker(['stop', '-t', '10', ...ids]);
+      });
+      this.store.update(name, { status: 'stopped', error: null });
+      this.event(name, 'stopped', `containers stopped; data is kept. Bring it back with: sbx start ${name}`);
+      return this.store.get(name)!;
+    } finally {
+      this.busy.delete(name);
+    }
+  }
+
+  /** Brings a stopped sandbox's containers back up. */
+  async start(name: string): Promise<Operation> {
+    if (!NAME_RE.test(name)) throw new ApiError(400, 'invalid_name', `name ${NAME_HINT}`);
+    if (this.busy.has(name)) throw new ApiError(409, 'busy', `sandbox '${name}' has an operation in progress`);
+    const record = this.store.get(name);
+    if (!record) throw new ApiError(404, 'not_found', `sandbox '${name}' does not exist`);
+    if (record.status === 'running') {
+      throw new ApiError(409, 'already_running', `'${name}' is already running`);
+    }
+    if (record.status !== 'stopped' && record.status !== 'failed') {
+      throw new ApiError(409, 'not_ready', `sandbox '${name}' is ${record.status}`);
+    }
+    if (!(await dockerAvailable())) {
+      throw new ApiError(503, 'docker_unavailable', 'Docker is not running; start Docker Desktop and retry');
+    }
+    await assertCanCreate(this.store.slotsInUse()).catch((err: Error) => {
+      throw new ApiError(409, 'capacity', err.message);
+    });
+    const traefik = await findTraefik();
+    if (!traefik) {
+      throw new ApiError(
+        503,
+        'platform_down',
+        'Traefik is not running; start it with: docker compose -f platform/docker-compose.yml up -d',
+      );
+    }
+
+    let loaded: LoadedSpec;
+    try {
+      loaded = loadSpec(path.resolve(repoRoot, record.specFile));
+    } catch (err) {
+      if (err instanceof SpecError) throw new ApiError(400, 'invalid_spec', err.message, err.problems);
+      throw err;
+    }
+    const r = renderSandbox(loaded, {
+      name,
+      branch: record.branch ?? undefined,
+      sha: record.commit ?? undefined,
+      depsHashes: dependencyHashes(loaded),
+    });
+    const file = path.resolve(repoRoot, record.composeFile);
+    writeFileSync(file, r.yaml);
+
+    this.busy.add(name);
+    this.store.update(name, { status: 'creating', error: null, urls: r.urls, mounts: r.mounts });
+    this.event(name, 'start', `starting stopped sandbox ${name}`);
+
+    const done = (async () => {
+      try {
+        const repair = async () => {
+          const repaired = await repairNetworks(r.project, r.expectedNetworks);
+          if (repaired.length > 0) this.event(name, 'repaired', `reconnected ${repaired.join(', ')}`);
+        };
+        for (const wave of r.startWaves) {
+          this.event(name, 'start', `starting ${wave.join(', ')}`);
+          await compose(r.project, file, ['up', '-d', '--no-build', '--no-deps', ...wave]);
+          await repair();
+          await waitForHealthy({
+            project: r.project,
+            composeFile: file,
+            services: wave,
+            timeoutMs: config.timeouts.healthyMs,
+            onStall: repair,
+          });
+        }
+        if (r.edgeNetwork) {
+          if (await attachTraefik(traefik, r.edgeNetwork)) this.event(name, 'route', `attached traefik to ${r.edgeNetwork}`);
+          await waitForUrls(r.urls, config.traefikPort, config.timeouts.urlsMs);
+        }
+        this.store.update(name, { status: 'running', error: null });
+        this.touch(name);
+        this.startWatching(name, r.mounts);
+        this.event(name, 'ready', r.urls.length > 0 ? `ready at ${r.urls.map((u) => u.url).join(', ')}` : 'ready');
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        this.store.update(name, { status: 'failed', error: message });
+        this.event(name, 'failed', message);
+      }
+    })().finally(() => this.busy.delete(name));
+
+    return { record: { ...record, status: 'creating', urls: r.urls, mounts: r.mounts }, done };
+  }
+
+  /**
+   * Removes Docker resources, worktrees and compose folders tagged for sbx that have no state record.
+   * With `images`, also drops unused sbx/* images and build cache.
+   */
+  async prune(opts: { images?: boolean } = {}): Promise<{
+    containers: string[];
+    networks: string[];
+    volumes: string[];
+    worktrees: string[];
+    composeDirs: string[];
+    images: string[];
+  }> {
+    if (!(await dockerAvailable())) {
+      throw new ApiError(503, 'docker_unavailable', 'Docker is not running; start Docker Desktop and retry');
+    }
+    const known = new Set(this.store.list().map((r) => r.name));
+    const result = {
+      containers: [] as string[],
+      networks: [] as string[],
+      volumes: [] as string[],
+      worktrees: [] as string[],
+      composeDirs: [] as string[],
+      images: [] as string[],
+    };
+
+    const managedNames = new Set(
+      lines(await docker(['ps', '-a', '--filter', 'label=sbx.managed=true', '--format', '{{.Label "sbx.name"}}'])).filter(
+        (n) => n && n !== 'platform',
+      ),
+    );
+    for (const name of managedNames) {
+      if (known.has(name) || RESERVED_NAMES.has(name)) continue;
+      const left = await labeledResources(name);
+      if (left.containers.length > 0) {
+        await docker(['rm', '-f', ...left.containers]);
+        result.containers.push(...left.containers);
+      }
+      for (const network of left.networks) {
+        await docker(['network', 'rm', network]).catch(() => undefined);
+        result.networks.push(network);
+      }
+      if (left.volumes.length > 0) {
+        await docker(['volume', 'rm', '-f', ...left.volumes]).catch(() => undefined);
+        result.volumes.push(...left.volumes);
+      }
+      await detachTraefik(name).catch(() => undefined);
+    }
+
+    if (existsSync(config.worktreesDir)) {
+      for (const entry of readdirSync(config.worktreesDir, { withFileTypes: true })) {
+        if (!entry.isDirectory() || known.has(entry.name)) continue;
+        const worktree = path.join(config.worktreesDir, entry.name);
+        await removeWorktree(repoRoot, worktree).catch(() => rmSync(worktree, { recursive: true, force: true }));
+        result.worktrees.push(entry.name);
+      }
+    }
+    if (existsSync(config.sandboxesDir)) {
+      for (const entry of readdirSync(config.sandboxesDir, { withFileTypes: true })) {
+        if (!entry.isDirectory() || known.has(entry.name)) continue;
+        rmSync(path.join(config.sandboxesDir, entry.name), { recursive: true, force: true });
+        result.composeDirs.push(entry.name);
+      }
+    }
+
+    if (opts.images) {
+      const dangling = lines(await docker(['images', 'sbx/*', '-f', 'dangling=true', '-q']).catch(() => ''));
+      if (dangling.length > 0) {
+        await docker(['rmi', '-f', ...dangling]).catch(() => undefined);
+        result.images.push(...dangling);
+      }
+      await docker(['builder', 'prune', '-f'], { timeoutMs: 2 * 60_000 }).catch(() => undefined);
+      await docker(['image', 'prune', '-f'], { timeoutMs: 60_000 }).catch(() => undefined);
+    }
+
+    return result;
+  }
+
+  /** One reaper pass: refresh Traefik activity, expire TTLs, idle-stop quiet sandboxes. */
+  async reap(): Promise<{ expired: string[]; idleStopped: string[] }> {
+    const expired: string[] = [];
+    const idleStopped: string[] = [];
+    if (!(await dockerAvailable())) return { expired, idleStopped };
+
+    const running = this.store.list().filter((r) => r.status === 'running');
+    const activity = await scanTraefikActivity(running.map((r) => r.name));
+    for (const [name, at] of activity) this.touch(name, at);
+
+    for (const record of this.store.expired()) {
+      if (this.busy.has(record.name)) continue;
+      try {
+        this.event(record.name, 'expire', `ttl reached (${record.expiresAt}); deleting`);
+        const op = await this.remove(record.name);
+        await op.done;
+        expired.push(record.name);
+      } catch (err) {
+        log.warn('failed to delete expired sandbox', {
+          sandbox: record.name,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    if (config.idleStopAfterMs > 0) {
+      for (const record of this.store.idle(config.idleStopAfterMs)) {
+        if (this.busy.has(record.name)) continue;
+        try {
+          await this.stop(
+            record.name,
+            `idle for ${Math.round(config.idleStopAfterMs / 60_000)}m with no requests; stopped to free memory`,
+          );
+          idleStopped.push(record.name);
+        } catch (err) {
+          log.warn('failed to idle-stop sandbox', {
+            sandbox: record.name,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+    }
+
+    return { expired, idleStopped };
+  }
+
   async list() {
     const counts = await containerCounts();
     return this.store.list().map((record) => {
@@ -468,6 +755,7 @@ export class SandboxManager {
     if (!NAME_RE.test(name)) throw new ApiError(400, 'invalid_name', `name ${NAME_HINT}`);
     const record = this.store.get(name);
     if (!record) throw new ApiError(404, 'not_found', `sandbox '${name}' does not exist`);
+    this.touch(name);
     const project = `sbx-${name}`;
     const file = path.resolve(repoRoot, record.composeFile);
     if (service !== undefined) {
@@ -484,6 +772,7 @@ export class SandboxManager {
     if (!NAME_RE.test(name)) throw new ApiError(400, 'invalid_name', `name ${NAME_HINT}`);
     const record = this.store.get(name);
     if (!record) throw new ApiError(404, 'not_found', `sandbox '${name}' does not exist`);
+    this.touch(name);
     if (!(await dockerAvailable())) {
       throw new ApiError(503, 'docker_unavailable', 'Docker is not running; start Docker Desktop and retry');
     }
@@ -596,6 +885,11 @@ export class SandboxManager {
         'Traefik is not running; start it with: docker compose -f platform/docker-compose.yml up -d',
       );
     }
+    try {
+      await assertCanCreate(this.store.slotsInUse());
+    } catch (err) {
+      throw new ApiError(409, 'capacity', (err as Error).message);
+    }
     const leftovers = await labeledResources(name);
     if (leftovers.containers.length + leftovers.networks.length + leftovers.volumes.length > 0) {
       throw new ApiError(
@@ -640,6 +934,7 @@ export class SandboxManager {
     writeFileSync(composeFile, rendered.yaml);
 
     const ttl = input.ttl ?? loaded.spec.limits.ttl;
+    const now = new Date().toISOString();
     this.busy.add(name);
     const record = this.store.insert({
       name,
@@ -650,6 +945,7 @@ export class SandboxManager {
       urls: rendered.urls,
       error: null,
       expiresAt: new Date(Date.now() + parseDurationMs(ttl)).toISOString(),
+      lastActivityAt: now,
       branch: checkout?.branch ?? null,
       commit: checkout?.sha ?? null,
       mode: loaded.spec.build.mode,
@@ -748,6 +1044,7 @@ export class SandboxManager {
       }
 
       this.store.update(name, { status: 'running', error: null });
+      this.touch(name);
       this.startWatching(name, r.mounts);
       this.event(name, 'ready', r.urls.length > 0 ? `ready at ${r.urls.map((u) => u.url).join(', ')}` : 'ready');
     } catch (err) {
@@ -809,6 +1106,7 @@ export class SandboxManager {
       createdAt: '',
       updatedAt: '',
       expiresAt: '',
+      lastActivityAt: '',
       branch: null,
       commit: null,
       mode: 'image',

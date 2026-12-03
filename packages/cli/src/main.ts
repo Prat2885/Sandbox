@@ -5,17 +5,21 @@ import {
   doctor,
   down,
   exec,
+  extend,
   logs,
   ls,
   mocks,
   open,
+  prune,
   redeploy,
   repoRoot,
   reset,
   restore,
   snapshot,
   snapshots,
+  start,
   status,
+  stop,
   up,
 } from './commands';
 
@@ -37,7 +41,11 @@ usage: sbx <command> [arguments]
   mocks <name>                               what the app sent to its fake services (payments, email)
   exec <name> <service> [-- command]         run a command in a container (default: a shell)
   open <name> [service]                      open the sandbox in the browser
+  extend <name> --ttl 2h                     give a sandbox more time before it expires
+  stop <name>                                stop containers but keep the data
+  start <name>                               bring a stopped sandbox back
   down <name>                                delete a sandbox and everything it created
+  prune [--images]                           remove leftovers with no matching sandbox
   doctor                                     check Docker, Traefik and the controller
   help                                       show this help
 
@@ -47,9 +55,13 @@ examples
   sbx redeploy feature-discounts
   sbx snapshot alpha before-checkout
   sbx restore alpha before-checkout
+  sbx extend alpha --ttl 2h
+  sbx stop alpha
+  sbx start alpha
   sbx logs alpha api -f
   sbx mocks alpha
   sbx exec alpha api -- wget -qO- https://example.com   (fails: sandboxes have no internet)
+  sbx prune --images
   sbx down alpha`;
 
 class UsageError extends Error {}
@@ -118,6 +130,23 @@ const commands: Record<string, Command> = {
     run: ([name, service, ...command]) => exec(name!, service!, command[0] === '--' ? command.slice(1) : command),
   },
   open: { usage: 'sbx open <name> [service]', positionals: [1, 2], run: ([name, service]) => open(name!, service) },
+  extend: {
+    usage: 'sbx extend <name> --ttl 2h',
+    options: { ttl: { type: 'string' } },
+    positionals: [1, 1],
+    run: ([name], v) => {
+      if (!v.ttl) throw new UsageError('usage: sbx extend <name> --ttl 2h');
+      return extend(name!, v.ttl as string);
+    },
+  },
+  stop: { usage: 'sbx stop <name>', positionals: [1, 1], run: ([name]) => stop(name!) },
+  start: { usage: 'sbx start <name>', positionals: [1, 1], run: ([name]) => start(name!) },
+  prune: {
+    usage: 'sbx prune [--images]',
+    options: { images: { type: 'boolean' } },
+    positionals: [0, 0],
+    run: (_args, v) => prune({ images: Boolean(v.images) }),
+  },
   down: { usage: 'sbx down <name>', positionals: [1, 1], run: ([name]) => down(name!) },
   doctor: { usage: 'sbx doctor', positionals: [0, 0], run: () => doctor() },
 };

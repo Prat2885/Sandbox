@@ -35,6 +35,25 @@ export function docker(args: string[], opts: RunOptions = {}): Promise<string> {
   });
 }
 
+/** Like docker(), but keeps stderr too (docker logs writes there). */
+export function dockerCombined(args: string[], opts: RunOptions = {}): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      'docker',
+      args,
+      { maxBuffer: 32 * 1024 * 1024, timeout: opts.timeoutMs ?? 5 * 60_000, windowsHide: true },
+      (err, stdout, stderr) => {
+        if (err) {
+          const code = (err as NodeJS.ErrnoException & { code?: number | string }).code ?? null;
+          reject(new CommandError(`docker ${args.join(' ')}`, code, String(stdout), String(stderr)));
+        } else {
+          resolve(`${stdout}${stderr}`);
+        }
+      },
+    );
+  });
+}
+
 export function compose(project: string, file: string, args: string[], opts?: RunOptions): Promise<string> {
   return docker(['compose', '-p', project, '-f', file, ...args], opts);
 }
